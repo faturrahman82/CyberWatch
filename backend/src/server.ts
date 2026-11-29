@@ -22,6 +22,7 @@ import { prisma } from "./db.js";
 import { PrismaSessionStore } from "./session-store.js";
 
 const app = express();
+app.set("trust proxy", 1);
 const logger = pino({ level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.cookie", "req.headers.authorization", "*.password", "*.passwordHash", "*.credential"] });
 const unsafe = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const staleSeconds = Number(process.env.AGENT_STALE_SECONDS ?? 90);
