@@ -9,6 +9,7 @@ import { ulid } from "ulid";
 import { app } from "./server.js";
 import { prisma } from "./db.js";
 import { verifyBackupFile } from "./backup-integrity.js";
+import { pruneTelemetry } from "./telemetry-retention.js";
 
 const adminEmail = "api-test-admin@cyberwatch.invalid";
 const adminPassword = "Api-Test-Only-Password-482!";
@@ -16,6 +17,9 @@ let adminPublicId = "";
 let assetId = "";
 let environmentPublicId = "";
 let agentToken = "";
+let assetDatabaseId = 0n;
+let agentDatabaseId = 0n;
+let environmentDatabaseId = 0n;
 const cleanupActorRefs: string[] = [];
 
 async function removeTestFixtures() {
@@ -71,6 +75,7 @@ beforeAll(async () => {
   const auditorRole = await prisma.role.upsert({ where: { key: "AUD" }, create: { key: "AUD", label: "Auditor" }, update: {} });
   const environment = await prisma.environment.create({ data: { publicId: ulid(), name: `API Test ${ulid()}`, source: "live" } });
   environmentPublicId = environment.publicId;
+  environmentDatabaseId = environment.id;
   const rule = await prisma.detectionRule.upsert({ where: { key: "security.login_failed" }, create: { key: "security.login_failed", name: "API test failed logins", category: "security.login_failed", enabled: true, version: 1, config: { threshold: 5, window_minutes: 10, severity: "high" } }, update: {} });
   await prisma.ruleVersion.upsert({ where: { ruleId_version: { ruleId: rule.id, version: rule.version } }, create: { ruleId: rule.id, version: rule.version, config: { threshold: 5, window_minutes: 10, severity: "high" } }, update: {} });
   const admin = await prisma.user.create({ data: { publicId: ulid(), name: "API Test Admin", email: adminEmail, passwordHash: await argon2.hash(adminPassword), roleId: adminRole.id } });
@@ -83,7 +88,9 @@ beforeAll(async () => {
   assetId = asset.publicId;
   const token = `cw_agent_${Buffer.from(cryptoRandom()).toString("base64url")}`;
   agentToken = token;
-  await prisma.agent.create({ data: { publicId: ulid(), assetId: asset.id, name: "API Test Agent", tokenPrefix: token.slice(0, 12), credentialHash: createHash("sha256").update(token).digest("hex") } });
+  assetDatabaseId = asset.id;
+  const agent = await prisma.agent.create({ data: { publicId: ulid(), assetId: asset.id, name: "API Test Agent", tokenPrefix: token.slice(0, 12), credentialHash: createHash("sha256").update(token).digest("hex") } });
+  agentDatabaseId = agent.id;
 });
 
 function cryptoRandom() {
@@ -97,6 +104,45 @@ afterAll(async () => {
 });
 
 describe("CyberWatch API boundary", () => {
+  it("prunes only raw telemetry older than two hours and preserves security events", async () => {
+    const now = new Date();
+    const stale = new Date(now.getTime() - 3 * 60 * 60 * 1000);
+    const recent = new Date(now.getTime() - 60 * 60 * 1000);
+    const oldId = ulid();
+    const recentId = ulid();
+    const service = await prisma.service.create({ data: { publicId: ulid(), assetId: assetDatabaseId, name: "Retention test service", probeConfigKey: `retention_${ulid().toLowerCase()}` } });
+    await prisma.$transaction([
+      prisma.serverMetric.create({ data: { assetId: assetDatabaseId, agentId: agentDatabaseId, eventId: `old-${oldId}`, observedAt: stale, receivedAt: stale } }),
+      prisma.agentHeartbeat.create({ data: { agentId: agentDatabaseId, eventId: `old-${oldId}`, observedAt: stale, receivedAt: stale } }),
+      prisma.serviceCheck.create({ data: { serviceId: service.id, eventId: `old-${oldId}`, observedAt: stale, receivedAt: stale, result: "healthy" } }),
+      prisma.securityEvent.create({ data: { environmentId: environmentDatabaseId, source: "retention-test", eventId: oldId, category: "retention.test", observedAt: stale, receivedAt: stale } }),
+    ]);
+    await prisma.$transaction([
+      prisma.serverMetric.create({ data: { assetId: assetDatabaseId, agentId: agentDatabaseId, eventId: `recent-${recentId}`, observedAt: stale, receivedAt: recent } }),
+      prisma.agentHeartbeat.create({ data: { agentId: agentDatabaseId, eventId: `recent-${recentId}`, observedAt: stale, receivedAt: recent } }),
+      prisma.serviceCheck.create({ data: { serviceId: service.id, eventId: `recent-${recentId}`, observedAt: stale, receivedAt: recent, result: "healthy" } }),
+    ]);
+
+    try {
+      const result = await pruneTelemetry(now);
+
+      expect(result).toMatchObject({ serverMetrics: 1, agentHeartbeats: 1, serviceChecks: 1 });
+      expect(await prisma.serverMetric.findUnique({ where: { agentId_eventId: { agentId: agentDatabaseId, eventId: `old-${oldId}` } } })).toBeNull();
+      expect(await prisma.agentHeartbeat.findUnique({ where: { agentId_eventId: { agentId: agentDatabaseId, eventId: `old-${oldId}` } } })).toBeNull();
+      expect(await prisma.serviceCheck.findUnique({ where: { serviceId_eventId: { serviceId: service.id, eventId: `old-${oldId}` } } })).toBeNull();
+      expect(await prisma.serverMetric.findUnique({ where: { agentId_eventId: { agentId: agentDatabaseId, eventId: `recent-${recentId}` } } })).not.toBeNull();
+      expect(await prisma.agentHeartbeat.findUnique({ where: { agentId_eventId: { agentId: agentDatabaseId, eventId: `recent-${recentId}` } } })).not.toBeNull();
+      expect(await prisma.serviceCheck.findUnique({ where: { serviceId_eventId: { serviceId: service.id, eventId: `recent-${recentId}` } } })).not.toBeNull();
+      expect(await prisma.securityEvent.count({ where: { source: "retention-test", eventId: oldId } })).toBe(1);
+    } finally {
+      await prisma.serviceCheck.deleteMany({ where: { serviceId: service.id } });
+      await prisma.agentHeartbeat.deleteMany({ where: { agentId: agentDatabaseId, eventId: { in: [`old-${oldId}`, `recent-${recentId}`] } } });
+      await prisma.serverMetric.deleteMany({ where: { agentId: agentDatabaseId, eventId: { in: [`old-${oldId}`, `recent-${recentId}`] } } });
+      await prisma.securityEvent.deleteMany({ where: { environmentId: environmentDatabaseId, source: "retention-test", eventId: oldId } });
+      await prisma.service.delete({ where: { id: service.id } });
+    }
+  });
+
   it("reports live database health without exposing connection details", async () => {
     const response = await request(app).get("/health").expect(200);
     expect(response.body).toMatchObject({ status: "ok", database: "connected" });

@@ -11,6 +11,7 @@ import { ulid } from "ulid";
 import { Prisma } from "./generated/prisma/client.js";
 import { verifyBackupFile } from "./backup-integrity.js";
 import { prisma } from "./db.js";
+import { pruneTelemetry, TELEMETRY_RETENTION_MS } from "./telemetry-retention.js";
 
 const workerId = `${process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? "lab"}-${randomUUID().slice(0, 8)}`;
 const backendRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -20,6 +21,7 @@ const mysql = process.env.MYSQL_PATH ?? "C:/laragon/bin/mysql/mysql-8.0.30-winx6
 const recoveryDatabase = "bgcw_recovery";
 const sourceDatabase = "bgcw_lab";
 let nextHealthScan = 0;
+let nextTelemetryPrune = 0;
 
 type ClaimedJob = { id: bigint; public_id: string; job_type: string; payload: Prisma.JsonValue; attempts: number };
 
@@ -236,6 +238,17 @@ async function execute(job: ClaimedJob) {
 async function loop() {
   console.info(`Worker CyberWatch aktif (${workerId}).`);
   while (true) {
+    if (Date.now() >= nextTelemetryPrune) {
+      try {
+        const removed = await pruneTelemetry();
+        nextTelemetryPrune = Date.now() + TELEMETRY_RETENTION_MS;
+        const total = removed.serverMetrics + removed.agentHeartbeats + removed.serviceChecks;
+        if (total > 0) console.info(`Telemetry lebih lama dari 2 jam dihapus: ${total} baris.`);
+      } catch (error) {
+        nextTelemetryPrune = Date.now() + 60_000;
+        console.error("Pembersihan telemetry gagal; dicoba kembali dalam satu menit.", error instanceof Error ? error.message : "unknown");
+      }
+    }
     if (Date.now() >= nextHealthScan) {
       nextHealthScan = Date.now() + 15_000;
       await evaluateMonitoringConditions().catch((error: unknown) => console.error("Evaluasi monitoring gagal.", error instanceof Error ? error.message : "unknown"));

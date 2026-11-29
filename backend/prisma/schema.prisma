@@ -151,6 +151,7 @@ model ServerMetric {
   uptimeS    BigInt?  @map("uptime_s") @db.UnsignedBigInt
   @@unique([agentId, eventId])
   @@index([assetId, observedAt])
+  @@index([receivedAt])
   @@map("server_metrics")
 }
 
@@ -163,6 +164,7 @@ model AgentHeartbeat {
   receivedAt DateTime @default(now()) @map("received_at") @db.DateTime(3)
   @@unique([agentId, eventId])
   @@index([agentId, observedAt])
+  @@index([receivedAt])
   @@map("agent_heartbeats")
 }
 
@@ -178,6 +180,7 @@ model ServiceCheck {
   reasonCode String?  @map("reason_code") @db.VarChar(64)
   @@unique([serviceId, eventId])
   @@index([serviceId, observedAt])
+  @@index([receivedAt])
   @@map("service_checks")
 }
 
