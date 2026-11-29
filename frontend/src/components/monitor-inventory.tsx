@@ -94,7 +94,7 @@ function getInventoryRows(assets: PageRecord[], snapshot: PageRecord | undefined
   return rows
 }
 
-function useInventory(environmentId: string, source: string) {
+export function useMonitorInventory(environmentId: string, source: string) {
   const assets = useQuery<PageRecord[]>({
     queryKey: ['monitoring', environmentId],
     queryFn: () => read(`/api/v1/monitoring?environment_id=${environmentId}`),
@@ -107,29 +107,37 @@ function useInventory(environmentId: string, source: string) {
     enabled: source === 'live',
     refetchInterval: LIVE_REFRESH_MS,
   })
-  return { assets, external, rows: getInventoryRows(assets.data ?? [], source === 'live' ? external.data : undefined) }
+  const rows = getInventoryRows(assets.data ?? [], source === 'live' ? external.data : undefined)
+  const resourceRows = rows.filter((row) => row.source !== 'Probe layanan')
+  const timestamps = rows.map((row) => row.sampledAt).filter((value): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value)))
+  const latestSampleAt = timestamps.sort((left, right) => Date.parse(right) - Date.parse(left))[0] ?? null
+  const loading = (!assets.data && assets.isPending) || (source === 'live' && !external.data && external.isPending)
+  const error = (!assets.data ? assets.error : null) ?? (source === 'live' && !external.data ? external.error : null)
+  return {
+    assets, external, rows, resourceCount: resourceRows.length,
+    agentAssetCount: resourceRows.filter((row) => row.source === 'Agent CyberWatch').length,
+    hmpsCount: resourceRows.filter((row) => row.source === 'HMPS').length,
+    proxmoxCount: resourceRows.filter((row) => row.source === 'Proxmox').length,
+    latestSampleAt, loading, error,
+  }
 }
 
 export function MonitorInventoryPanel({ environmentId, source }: { environmentId: string; source: string }) {
-  const { assets, external, rows } = useInventory(environmentId, source)
-  const loading = (!assets.data && assets.isPending) || (source === 'live' && !external.data && external.isPending)
-  const error = (!assets.data ? assets.error : null) ?? (source === 'live' && !external.data ? external.error : null)
+  const { rows, resourceCount, loading, error } = useMonitorInventory(environmentId, source)
   const tableRows = rows.map((row) => [
     <b key={`${row.id}-name`}>{row.name}</b>, row.source, row.type,
     <Status key={`${row.id}-status`} value={row.status} label={row.statusLabel} />,
     row.cpu, row.memory, row.disk, dateTime(row.sampledAt),
   ])
 
-  return <Panel title="Semua monitor" subtitle={`${rows.length} sumber daya · agent, HMPS, dan seluruh resource Proxmox pada lingkungan terpilih`}>
+  return <Panel title="Semua monitor" subtitle={`${resourceCount} sumber daya · ${rows.length - resourceCount} probe layanan · sumber dari agent, HMPS, dan Proxmox`}>
     {rows.length > 0 && error && <p className="monitor-source-warning">Sebagian sumber monitor belum berhasil dimuat. Data yang tersedia tetap ditampilkan.</p>}
     <div className="monitor-inventory-table"><DataTable columns={['Nama', 'Sumber', 'Jenis', 'Status', 'CPU', 'Memori', 'Disk', 'Sampel terakhir']} rows={tableRows} loading={loading} error={rows.length ? undefined : error} empty={source === 'demo' ? 'Belum ada aset pada lingkungan Demo · Data ilustratif.' : 'Belum ada monitor yang terdaftar atau terhubung.'} /></div>
   </Panel>
 }
 
 export function MonitorInventoryMenu({ environmentId, source }: { environmentId: string; source: string }) {
-  const { assets, external, rows } = useInventory(environmentId, source)
-  const loading = (!assets.data && assets.isPending) || (source === 'live' && !external.data && external.isPending)
-  const error = (!assets.data ? assets.error : null) ?? (source === 'live' && !external.data ? external.error : null)
+  const { rows, loading, error } = useMonitorInventory(environmentId, source)
 
   return <details className="monitor-menu">
     <summary aria-label={`Semua monitor, ${rows.length} sumber daya`}><Monitor size={16} /><span className="monitor-menu-label">Monitor</span><b>{loading ? '…' : rows.length}</b><ChevronDown size={13} /></summary>
