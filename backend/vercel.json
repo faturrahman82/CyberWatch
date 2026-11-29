@@ -1,10 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "daemons": {
-    "telemetry-retention": {
+    "cyberwatch-worker": {
       "root": ".",
-      "entrypoint": "Dockerfile.retention",
-      "command": ["node", "dist/src/retention-worker.js"],
+      "entrypoint": "Dockerfile.worker",
+      "command": ["node", "dist/src/worker.js"],
       "instances": {
         "sin1": 1
       }

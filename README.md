@@ -176,11 +176,13 @@ Buka `http://127.0.0.1:5173`. API health tersedia di `http://127.0.0.1:4000/heal
 
 ## Deployment Vercel
 
-Aiven MySQL 8.4.11 dipakai sebagai database staging. Koneksi remote wajib memakai TLS dan CA Aiven. Backend menerima `DATABASE_SSL_CA_PATH` untuk CA PEM lokal atau `DATABASE_SSL_CA_BASE64` untuk environment deployment; migrasi staging lokal memakai `STAGING_DATABASE_URL` dan `STAGING_DATABASE_SSL_CA_PATH`. Nilai koneksi dan CA aktif tidak disimpan dalam Git.
+Aiven MySQL 8.4.11 menjadi database remote. Koneksi produksi wajib memakai TLS dan CA Aiven. Backend membaca CA dari `DATABASE_SSL_CA_BASE64` di Vercel, sedangkan migrasi manual lokal menggunakan `STAGING_DATABASE_URL` dan `STAGING_DATABASE_SSL_CA_PATH`. Simpan semua nilai rahasia di environment Vercel atau file lokal yang diabaikan Git.
 
-Worker menghapus raw telemetry (`server_metrics`, `agent_heartbeats`, `service_checks`) yang diterima lebih dari 2 jam sebelumnya. Security events, alerts, incidents, audit logs, dan backup records tidak ikut terhapus oleh pembersihan ini.
+Impor repository yang sama sebagai dua project Vercel dengan root directory `backend` dan `frontend`. Project backend menjalankan Express sebagai Function dan `Dockerfile.worker` sebagai Daemon untuk job backup, verifikasi, uji pemulihan, dan pembersihan telemetry. Project frontend meneruskan `/api/*` ke domain project backend agar sesi tetap satu origin. Backend membutuhkan `DATABASE_URL`, `DATABASE_SSL_CA_BASE64`, `SESSION_SECRET`, `SESSION_SECURE=true`, `FRONTEND_ORIGIN`, `PROXMOX_BASE_URL`, `PROXMOX_ALLOWED_HOSTS`, `PROXMOX_API_TOKEN`, `BACKUP_STORAGE_DRIVER=blob`, `BACKUP_SOURCE_DATABASE`, `BACKUP_SOURCE_CONFIG_KEY`, `RECOVERY_DATABASE`, serta token Blob privat dari integrasi Vercel Storage. Isi HMON hanya jika endpoint dan kuncinya tersedia.
 
-Build FE dan BE lokal sudah lulus. Konfigurasi backend mengekspor Express untuk Vercel Functions dan menyediakan Daemon terpisah untuk purge telemetry; project Vercel CyberWatch sendiri belum dibuat. Tetapkan root project `frontend` dan `backend`, lalu isi environment Production backend dengan database Aiven ber-TLS, `SESSION_SECRET`, serta origin frontend. Monitoring Proxmox saat ini diperbarui saat endpoint monitoring diminta, belum menjadi sampling kontinu yang disimpan sebagai time series. Backup/restore cloud masih menunggu adapter object storage privat karena filesystem Daemon tidak persisten; jangan jalankan worker backup lokal sebagai worker produksi.
+Backup privat disimpan di Vercel Blob; file sementara worker dihapus setelah dipakai. Pastikan target database pemulihan terpisah dan diizinkan sebelum menjalankan uji restore. Worker menghapus raw telemetry (`server_metrics`, `agent_heartbeats`, `service_checks`) yang diterima lebih dari 2 jam sebelumnya; security events, alerts, incidents, audit logs, dan backup records tetap mengikuti retensinya sendiri.
+
+Integrasi Proxmox mengambil data saat endpoint monitoring diminta. Function tidak menyimpan polling kontinu di memori; Worker berjalan terpisah untuk job dan purge. Tanpa konfigurasi HMON, panel HMON menampilkan keadaan belum terhubung. Vercel Daemons masih dalam public beta dan pemakaian mengikuti kuota akun.
 
 Jangan menaruh token, API key, password, file `.env`, konfigurasi agent aktif, atau backup di source code, README, issue publik, maupun screenshot.
 
@@ -207,7 +209,7 @@ Tes backend/browser memakai database khusus `bgcw_test`. Pastikan `TEST_DATABASE
 
 ## Status deployment
 
-Vercel dipilih sebagai target, tetapi project belum dideploy. Frontend sudah memiliki fallback SPA untuk deep link React Router. Sebelum aplikasi cloud dapat berfungsi penuh, repository perlu dihubungkan ke Vercel, database MySQL cloud dan object storage backup perlu disiapkan, serta collector dan worker perlu dipindahkan dari siklus proses lokal ke runtime yang sesuai. Lihat dokumentasi resmi [Vercel Daemons](https://vercel.com/daemons) dan perhatikan batasannya.
+Deployment dilakukan dari branch `main`. Periksa domain frontend/backend, migrasi database, login admin pertama, monitoring, worker, dan Blob setelah setiap project terbit. Vercel Daemons berjalan terpisah dari request HTTP, sedangkan collector host lokal tetap dijalankan dari komputer yang dipantau. Lihat [dokumentasi Vercel Daemons](https://vercel.com/docs/daemons) untuk status beta dan batas platform.
 
 ## Lisensi
 

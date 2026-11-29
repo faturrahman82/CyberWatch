@@ -2,7 +2,7 @@ import "dotenv/config";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, open, rm, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -10,18 +10,26 @@ import { pipeline } from "node:stream/promises";
 import { ulid } from "ulid";
 import { Prisma } from "./generated/prisma/client.js";
 import { verifyBackupFile } from "./backup-integrity.js";
+import { backupLocalPath, backupStorageDriver, deleteBackup, downloadBackup, uploadBackup } from "./backup-storage.js";
 import { prisma } from "./db.js";
 import { pruneTelemetry, TELEMETRY_RETENTION_MS } from "./telemetry-retention.js";
 
 const workerId = `${process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? "lab"}-${randomUUID().slice(0, 8)}`;
 const backendRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const backupDir = resolve(backendRoot, "storage", "backups");
-const mysqlDump = process.env.MYSQLDUMP_PATH ?? "C:/laragon/bin/mysql/mysql-8.0.30-winx64/bin/mysqldump.exe";
-const mysql = process.env.MYSQL_PATH ?? "C:/laragon/bin/mysql/mysql-8.0.30-winx64/bin/mysql.exe";
-const recoveryDatabase = "bgcw_recovery";
-const sourceDatabase = "bgcw_lab";
+const backupDir = resolve(process.env.BACKUP_TMP_DIR ?? resolve(backendRoot, "storage", "backups"));
+const mysqlDump = process.env.MYSQLDUMP_PATH ?? (process.platform === "win32" ? "C:/laragon/bin/mysql/mysql-8.0.30-winx64/bin/mysqldump.exe" : "mariadb-dump");
+const mysql = process.env.MYSQL_PATH ?? (process.platform === "win32" ? "C:/laragon/bin/mysql/mysql-8.0.30-winx64/bin/mysql.exe" : "mariadb");
+const recoveryDatabase = process.env.RECOVERY_DATABASE ?? "bgcw_recovery";
+const sourceDatabase = process.env.BACKUP_SOURCE_DATABASE ?? "bgcw_lab";
+const sourceConfigKey = process.env.BACKUP_SOURCE_CONFIG_KEY ?? "cyberwatch_lab";
+const backupDriver = backupStorageDriver();
+if (process.env.NODE_ENV === "production" && backupDriver !== "blob") throw new Error("BACKUP_BLOB_REQUIRED_IN_PRODUCTION");
+if (process.env.NODE_ENV === "production" && backupDriver === "blob" && !process.env.BLOB_READ_WRITE_TOKEN && !process.env.BLOB_STORE_ID) throw new Error("BACKUP_BLOB_NOT_CONFIGURED");
 let nextHealthScan = 0;
 let nextTelemetryPrune = 0;
+let nextBackupRetention = 0;
+
+const BACKUP_RETENTION_SCAN_MS = 60 * 60 * 1000;
 
 type ClaimedJob = { id: bigint; public_id: string; job_type: string; payload: Prisma.JsonValue; attempts: number };
 
@@ -35,9 +43,24 @@ async function withCredentials<T>(run: (optionFile: string) => Promise<T>): Prom
   const credentials = dbCredentials();
   await mkdir(backupDir, { recursive: true });
   const optionFile = resolve(backupDir, `.mysql-${workerId}.cnf`);
+  const configuredCaPath = process.env.DATABASE_SSL_CA_PATH?.trim();
+  const caBase64 = process.env.DATABASE_SSL_CA_BASE64?.trim();
+  let temporaryCaPath: string | null = null;
+  let caPath: string | null = configuredCaPath ? resolve(process.cwd(), configuredCaPath) : null;
+  if (caBase64) {
+    const ca = Buffer.from(caBase64, "base64");
+    if (!ca.toString("utf8").includes("-----BEGIN CERTIFICATE-----")) throw new Error("DATABASE_SSL_CA_BASE64_INVALID");
+    temporaryCaPath = resolve(backupDir, `.mysql-${workerId}.ca.pem`);
+    await writeFile(temporaryCaPath, ca, { mode: 0o600, flag: "wx" });
+    caPath = temporaryCaPath;
+  }
   const password = credentials.password.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
-  await writeFile(optionFile, `[client]\nhost=${credentials.host}\nport=${credentials.port}\nuser=${credentials.user}\npassword="${password}"\nprotocol=tcp\n`, { mode: 0o600, flag: "wx" });
-  try { return await run(optionFile); } finally { await rm(optionFile, { force: true }); }
+  const tlsOptions = caPath ? `ssl-ca="${caPath}"\nssl-verify-server-cert\n` : "";
+  await writeFile(optionFile, `[client]\nhost=${credentials.host}\nport=${credentials.port}\nuser=${credentials.user}\npassword="${password}"\nprotocol=tcp\n${tlsOptions}`, { mode: 0o600, flag: "wx" });
+  try { return await run(optionFile); } finally {
+    await rm(optionFile, { force: true });
+    if (temporaryCaPath) await rm(temporaryCaPath, { force: true });
+  }
 }
 
 async function runDump(optionFile: string, destination: string): Promise<void> {
@@ -95,18 +118,14 @@ async function header(file: string) {
   } finally { await handle.close(); }
 }
 
-function backupPath(storageKey: string | null) {
-  if (!storageKey || basename(storageKey) !== storageKey || !/^[0-9A-HJKMNP-TV-Z]{26}\.sql$/.test(storageKey)) throw new Error("BACKUP_PATH_INVALID");
-  return resolve(backupDir, storageKey);
-}
-
 async function runBackup(recordId: string) {
   const record = await prisma.backupRecord.findUnique({ where: { publicId: recordId }, include: { job: true } });
-  if (!record || record.job.sourceConfigKey !== "cyberwatch_lab") throw new Error("BACKUP_SOURCE_NOT_ALLOWED");
+  if (!record || record.job.sourceConfigKey !== sourceConfigKey) throw new Error("BACKUP_SOURCE_NOT_ALLOWED");
   if (record.status === "succeeded" && record.storageKey) return;
   const storageKey = `${record.publicId}.sql`;
-  const destination = backupPath(storageKey);
+  const destination = backupLocalPath(storageKey, backupDir);
   await prisma.backupRecord.update({ where: { id: record.id }, data: { status: "running", verificationStatus: "pending", storageKey } });
+  let uploaded = false;
   try {
     await withCredentials((optionFile) => runDump(optionFile, destination));
     const file = await stat(destination);
@@ -114,28 +133,59 @@ async function runBackup(recordId: string) {
     const digest = await checksum(destination);
     const firstBytes = await header(destination);
     if (!firstBytes.includes("MySQL dump") && !firstBytes.includes("MariaDB dump")) throw new Error("BACKUP_FORMAT_INVALID");
+    await uploadBackup(storageKey, destination);
+    uploaded = backupDriver === "blob";
     await prisma.$transaction(async (tx) => {
       await tx.backupRecord.update({ where: { id: record.id }, data: { status: "succeeded", verificationStatus: "pending", finishedAt: new Date(), recoveryPointAt: new Date(), storageKey, byteSize: BigInt(file.size), sha256: digest } });
       await tx.backgroundJob.create({ data: { publicId: ulid(), jobType: "backup_verify", payload: { backup_record_id: record.publicId }, status: "queued", availableAt: new Date() } });
     });
   } catch (error) {
     await rm(destination, { force: true });
+    if (uploaded) await deleteBackup(storageKey, backupDir).catch(() => undefined);
     await prisma.backupRecord.update({ where: { id: record.id }, data: { status: "failed", verificationStatus: "failed", finishedAt: new Date(), errorCode: error instanceof Error ? error.message.slice(0, 64) : "BACKUP_FAILED", storageKey: null } });
     throw error;
+  } finally {
+    if (backupDriver === "blob") await rm(destination, { force: true });
   }
 }
 
 async function verifyBackup(recordId: string) {
   const record = await prisma.backupRecord.findUnique({ where: { publicId: recordId } });
   if (!record || record.status !== "succeeded" || !record.sha256 || !record.storageKey) throw new Error("BACKUP_NOT_READY");
-  const file = backupPath(record.storageKey);
+  const file = backupLocalPath(record.storageKey, backupDir);
   try {
+    await downloadBackup(record.storageKey, file);
     await verifyBackupFile(file, Number(record.byteSize), record.sha256);
   } catch {
     await prisma.backupRecord.update({ where: { id: record.id }, data: { verificationStatus: "failed", errorCode: "CHECKSUM_MISMATCH" } });
     throw new Error("BACKUP_CHECKSUM_FAILED");
+  } finally {
+    if (backupDriver === "blob") await rm(file, { force: true });
   }
   await prisma.backupRecord.update({ where: { id: record.id }, data: { verificationStatus: "verified" } });
+}
+
+async function pruneExpiredBackups() {
+  const jobs = await prisma.backupJob.findMany({ select: { id: true, retentionDays: true } });
+  const now = Date.now();
+  for (const job of jobs) {
+    const records = await prisma.backupRecord.findMany({
+      where: { jobId: job.id, status: "succeeded", verificationStatus: "verified", storageKey: { not: null } },
+      orderBy: { finishedAt: "desc" },
+      include: { _count: { select: { tests: true, incidentEvidence: true } } },
+    });
+    const newest = records[0];
+    const cutoff = now - job.retentionDays * 24 * 60 * 60 * 1000;
+    for (const record of records) {
+      if (record.id === newest?.id || !record.finishedAt || record.finishedAt.getTime() >= cutoff || record._count.tests || record._count.incidentEvidence || !record.storageKey) continue;
+      try {
+        await deleteBackup(record.storageKey, backupDir);
+        await prisma.backupRecord.update({ where: { id: record.id }, data: { status: "expired", verificationStatus: "expired", storageKey: null } });
+      } catch (error) {
+        console.error("Penghapusan backup lama gagal; dicoba pada siklus berikutnya.", error instanceof Error ? error.message : "unknown");
+      }
+    }
+  }
 }
 
 async function evaluateMonitoringConditions() {
@@ -190,11 +240,12 @@ async function restoreTest(testId: string) {
   if (!test || test.targetConfigKey !== recoveryDatabase) throw new Error("RECOVERY_TARGET_NOT_ALLOWED");
   const backup = test.backupRecord;
   if (backup.status !== "succeeded" || backup.verificationStatus !== "verified" || !backup.sha256 || !backup.storageKey) throw new Error("BACKUP_UNVERIFIED");
-  const source = backupPath(backup.storageKey);
-  if (await checksum(source) !== backup.sha256) throw new Error("BACKUP_CHECKSUM_FAILED");
+  const source = backupLocalPath(backup.storageKey, backupDir);
   await prisma.recoveryTest.update({ where: { id: test.id }, data: { status: "running", startedAt: new Date(), disruptionAt: new Date(), recoveryPointAt: backup.recoveryPointAt } });
   const started = Date.now();
   try {
+    await downloadBackup(backup.storageKey, source);
+    if (await checksum(source) !== backup.sha256) throw new Error("BACKUP_CHECKSUM_FAILED");
     await withCredentials((optionFile) => runRestore(optionFile, source));
     const elapsedSeconds = Math.max(0, Math.round((Date.now() - started) / 1000));
     const gapSeconds = backup.recoveryPointAt ? Math.max(0, Math.round((Date.now() - backup.recoveryPointAt.getTime()) / 1000)) : null;
@@ -207,6 +258,8 @@ async function restoreTest(testId: string) {
   } catch (error) {
     await prisma.recoveryTest.update({ where: { id: test.id }, data: { status: "failed", verifiedAt: new Date(), outcome: "failed", evidence: { target_database: recoveryDatabase, error_code: error instanceof Error ? error.message.slice(0, 64) : "RESTORE_FAILED" } } });
     throw error;
+  } finally {
+    if (backupDriver === "blob") await rm(source, { force: true });
   }
 }
 
@@ -248,6 +301,10 @@ async function loop() {
         nextTelemetryPrune = Date.now() + 60_000;
         console.error("Pembersihan telemetry gagal; dicoba kembali dalam satu menit.", error instanceof Error ? error.message : "unknown");
       }
+    }
+    if (Date.now() >= nextBackupRetention) {
+      nextBackupRetention = Date.now() + BACKUP_RETENTION_SCAN_MS;
+      await pruneExpiredBackups().catch((error: unknown) => console.error("Evaluasi retensi backup gagal.", error instanceof Error ? error.message : "unknown"));
     }
     if (Date.now() >= nextHealthScan) {
       nextHealthScan = Date.now() + 15_000;
