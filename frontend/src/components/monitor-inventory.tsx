@@ -113,12 +113,17 @@ export function useMonitorInventory(environmentId: string, source: string) {
   const latestSampleAt = timestamps.sort((left, right) => Date.parse(right) - Date.parse(left))[0] ?? null
   const loading = (!assets.data && assets.isPending) || (source === 'live' && !external.data && external.isPending)
   const error = (!assets.data ? assets.error : null) ?? (source === 'live' && !external.data ? external.error : null)
+  const hmpsState = String(asRecord(external.data?.hmps)?.state ?? 'unknown')
+  const proxmoxState = String(asRecord(external.data?.proxmox)?.state ?? 'unknown')
+  const integrationOnlineCount = [hmpsState, proxmoxState].filter((state) => state === 'online' || state === 'partial').length
+  const stateLabel = (state: string) => ({ online: 'aktif', partial: 'sebagian', stale: 'terlambat', offline: 'offline', not_configured: 'belum dikonfigurasi', connecting: 'menghubungkan' } as Record<string, string>)[state] ?? 'belum diketahui'
+  const integrationDetails = `HMPS ${stateLabel(hmpsState)} · Proxmox ${stateLabel(proxmoxState)}`
   return {
     assets, external, rows, resourceCount: resourceRows.length,
     agentAssetCount: resourceRows.filter((row) => row.source === 'Agent CyberWatch').length,
     hmpsCount: resourceRows.filter((row) => row.source === 'HMPS').length,
     proxmoxCount: resourceRows.filter((row) => row.source === 'Proxmox').length,
-    latestSampleAt, loading, error,
+    latestSampleAt, loading, error, integrationOnlineCount, integrationDetails,
   }
 }
 

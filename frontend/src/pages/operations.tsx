@@ -27,7 +27,7 @@ export function OverviewPage() {
     <div className="source-note"><span className={`source-dot ${source === 'live' ? 'source-live' : 'source-demo'}`} />{source === 'live' ? `Data langsung · ${snapshot?.environment_name ?? environmentName}` : `Demo · ${environmentName} · Data ilustratif` }<span className="note-separator" />Pembaruan terakhir: {dateTime(latestUpdate)}</div>
     <div className="kpi-grid kpi-grid-four">
       <Kpi label="Sumber daya terpantau" value={monitors.loading ? '…' : monitors.resourceCount} detail={source === 'live' ? monitorBreakdown : 'Aset pada Demo · Data ilustratif'} icon={Server} />
-      <Kpi label="Agent internal aktif" value={snapshot ? `${fmt(snapshot.online_agents, '0')} / ${fmt(snapshot.total_agents, '0')}` : 'N/A'} detail={snapshot ? `${fmt(snapshot.stale_agents, '0')} terlambat · ${fmt(snapshot.offline_agents, '0')} offline · khusus agent CyberWatch` : 'Status heartbeat agent'} icon={Activity} accent />
+      <Kpi label="Integrasi merespons" value={source === 'live' ? monitors.external.isPending ? '…' : `${monitors.integrationOnlineCount} / 2` : '—'} detail={source === 'live' ? monitors.integrationDetails : 'Sumber live dipisahkan dari Demo'} icon={Activity} accent />
       <Kpi label="Alert prioritas" value={fmt(snapshot?.critical_alerts, 'N/A')} detail="Alert CyberWatch · metrik eksternal tidak otomatis menjadi alert" icon={ShieldAlert} />
       <Kpi label="Insiden terbuka" value={fmt(snapshot?.open_incidents, 'N/A')} detail="Insiden dari alur triage CyberWatch" icon={Bell} />
     </div>
