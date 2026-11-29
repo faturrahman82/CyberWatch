@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "npm ci --include=dev",
   "buildCommand": "npm run prisma:generate",
   "daemons": {
     "cyberwatch-worker": {
