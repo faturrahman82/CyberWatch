@@ -34,6 +34,7 @@ const snapshot: MonitoringSnapshot = {
   hmps: { state: process.env.HMON_API_KEY ? "connecting" : "not_configured", checkedAt: null, lastSuccessAt: null, errorCode: null, metrics: null, history: [] },
   proxmox: { state: process.env.PROXMOX_API_TOKEN ? "connecting" : "not_configured", checkedAt: null, lastSuccessAt: null, errorCode: null, endpoints: {}, data: null, history: [] },
 };
+let activePoll: Promise<void> | null = null;
 
 function record(value: unknown): JsonRecord | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : null;
@@ -304,18 +305,22 @@ export function getExternalMonitoringSnapshot(): MonitoringSnapshot {
   };
 }
 
-export function startExternalMonitoring() {
-  let stopped = false;
-  let polling = false;
-  const poll = async () => {
-    if (stopped || polling) return;
-    polling = true;
+export async function refreshExternalMonitoring() {
+  if (activePoll) return activePoll;
+  activePoll = (async () => {
     snapshot.sampledAt = new Date().toISOString();
     await Promise.allSettled([pollHmps(), pollProxmox()]);
-    polling = false;
-  };
-  void poll();
-  const timer = setInterval(() => { void poll(); }, POLL_INTERVAL_MS);
+  })();
+  try {
+    await activePoll;
+  } finally {
+    activePoll = null;
+  }
+}
+
+export function startExternalMonitoring() {
+  void refreshExternalMonitoring();
+  const timer = setInterval(() => { void refreshExternalMonitoring(); }, POLL_INTERVAL_MS);
   timer.unref();
-  return () => { stopped = true; clearInterval(timer); };
+  return () => clearInterval(timer);
 }

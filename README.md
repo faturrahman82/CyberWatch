@@ -180,7 +180,7 @@ Aiven MySQL 8.4.11 dipakai sebagai database staging. Koneksi remote wajib memaka
 
 Worker menghapus raw telemetry (`server_metrics`, `agent_heartbeats`, `service_checks`) yang diterima lebih dari 2 jam sebelumnya. Security events, alerts, incidents, audit logs, dan backup records tidak ikut terhapus oleh pembersihan ini.
 
-Build FE dan BE lokal sudah lulus. Project Vercel CyberWatch belum dibuat; penyesuaian Express serverless, proses collector/backup yang persisten, object storage backup, environment Production, dan pemeriksaan health deployment masih menjadi release gate.
+Build FE dan BE lokal sudah lulus. Konfigurasi backend mengekspor Express untuk Vercel Functions dan menyediakan Daemon terpisah untuk purge telemetry; project Vercel CyberWatch sendiri belum dibuat. Tetapkan root project `frontend` dan `backend`, lalu isi environment Production backend dengan database Aiven ber-TLS, `SESSION_SECRET`, serta origin frontend. Monitoring Proxmox saat ini diperbarui saat endpoint monitoring diminta, belum menjadi sampling kontinu yang disimpan sebagai time series. Backup/restore cloud masih menunggu adapter object storage privat karena filesystem Daemon tidak persisten; jangan jalankan worker backup lokal sebagai worker produksi.
 
 Jangan menaruh token, API key, password, file `.env`, konfigurasi agent aktif, atau backup di source code, README, issue publik, maupun screenshot.
 

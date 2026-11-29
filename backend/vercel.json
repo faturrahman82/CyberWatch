@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "daemons": {
+    "telemetry-retention": {
+      "root": ".",
+      "entrypoint": "Dockerfile.retention",
+      "command": ["node", "dist/src/retention-worker.js"],
+      "instances": {
+        "sin1": 1
+      }
+    }
+  }
+}

@@ -172,8 +172,9 @@ app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
 });
 
 export { app };
+export default app;
 
-if (process.env.NODE_ENV !== "test") {
+if (process.env.NODE_ENV !== "test" && process.env.VERCEL !== "1") {
   const port = Number(process.env.PORT ?? 4000);
   const stopMonitoring = startExternalMonitoring();
   const server = app.listen(port, "127.0.0.1", () => logger.info({ port }, "CyberWatch API listening"));
