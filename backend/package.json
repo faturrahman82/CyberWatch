@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "node dist/src/server.js",
-    "build": "prisma generate && tsc -p tsconfig.json",
+    "build": "prisma generate && esbuild src/server.ts src/worker.ts --bundle --platform=node --format=esm --packages=external --outdir=dist/src",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "oxlint src",
     "test": "tsx scripts/test-integration.ts",
@@ -60,6 +60,7 @@
     "@types/supertest": "^7.2.1",
     "@types/swagger-ui-express": "^4.1.8",
     "cross-env": "^10.1.0",
+    "esbuild": "^0.28.2",
     "oxlint": "^1.95.0",
     "supertest": "^7.3.2",
     "tsx": "^4.23.15",
