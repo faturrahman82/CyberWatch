@@ -211,6 +211,8 @@ Tes backend/browser memakai database khusus `bgcw_test`. Pastikan `TEST_DATABASE
 
 Deployment dilakukan dari branch `main`. Periksa domain frontend/backend, migrasi database, login admin pertama, monitoring, worker, dan Blob setelah setiap project terbit. Vercel Daemons berjalan terpisah dari request HTTP, sedangkan collector host lokal tetap dijalankan dari komputer yang dipantau. Lihat [dokumentasi Vercel Daemons](https://vercel.com/docs/daemons) untuk status beta dan batas platform.
 
+Status setup: project backend `cyberwatch-api` sudah dibuat di Vercel dan Blob privat wilayah Singapura sudah disiapkan. Aiven `defaultdb` sudah dimigrasi serta di-seed; saat ini database itu dipakai untuk layanan cloud dan belum dipisah menjadi instance produksi khusus. Project frontend, domain API aktif, database pemulihan `bgcw_recovery`, dan akun admin produksi masih perlu diselesaikan sebelum verifikasi deployment end-to-end.
+
 ## Lisensi
 
 Lisensi repository belum ditentukan.
