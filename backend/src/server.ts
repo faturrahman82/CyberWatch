@@ -1,3 +1,4 @@
+/// <reference path="./types.d.ts" />
 import "dotenv/config";
 import { registerAuthRoutes } from './routes/auth.js'
 import { registerInfrastructureRoutes } from './routes/infrastructure.js'
