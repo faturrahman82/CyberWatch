@@ -6,6 +6,7 @@ import { ApiError, clearSession } from './lib/api'
 import type { User } from './app/model'
 import { pages, pageInfo, read, write, getErrorMessage } from './app/model'
 import { FullState } from './components/shared'
+import { MonitorInventoryMenu } from './components/monitor-inventory'
 import { PageEnvironmentContext } from './app/environment'
 
 const OverviewPage = lazy(() => import('./pages/operations').then((module) => ({ default: module.OverviewPage })))
@@ -134,6 +135,7 @@ function AppShell({ user, signOut, children }: { user: User; signOut: () => void
         <div className="breadcrumb"><span>CyberWatch</span><span className="breadcrumb-sep">/</span><strong>{activeMeta.title}</strong></div>
         <div className="topbar-tools">
           <label className="environment-select"><span className={`source-dot ${selected?.source === 'live' ? 'source-live' : 'source-demo'}`} /><select aria-label="Pilih lingkungan data" value={environmentId} onChange={(event) => setEnvironmentId(event.target.value)}>{user.environments.map((environment) => <option key={environment.publicId} value={environment.publicId}>{environment.source === 'live' ? 'LIVE' : 'DEMO · DATA ILUSTRATIF'} · {environment.name}</option>)}</select><ChevronDown size={13} /></label>
+          <MonitorInventoryMenu environmentId={environmentId} source={selected?.source ?? 'live'} />
           <span className="topbar-date"><Clock3 size={14} /> {new Intl.DateTimeFormat('id-ID', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Asia/Jakarta' }).format(today)}</span>
           <div className="topbar-person"><span className="avatar">{user.name.slice(0, 1).toUpperCase()}</span><span>{user.name.split(' ')[0]}</span></div>
         </div>

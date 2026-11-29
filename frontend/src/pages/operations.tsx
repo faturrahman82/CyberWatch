@@ -10,6 +10,7 @@ import { read, readEnvelope, write, fmt, dateTime, percent, titleCase, getErrorM
 import { useEnvironment } from '../app/environment'
 import { useRefresh } from '../app/hooks'
 import { PageHeading, Panel, PageState, Status, Kpi, DataTable, PageControls, Field, DetailItem } from '../components/shared'
+import { MonitorInventoryPanel } from '../components/monitor-inventory'
 
 export function OverviewPage() {
   const { environmentId, environmentName, source } = useEnvironment()
@@ -37,6 +38,7 @@ export function OverviewPage() {
         </Panel>
       </div>
       <ExternalMonitoringPanel source={source} />
+      <MonitorInventoryPanel environmentId={environmentId} source={source} />
       <Panel title="Ringkasan operasional" subtitle="Nilai dihitung dari record lab yang tersedia.">
         <div className="summary-strip"><SummaryLink to="/monitoring" icon={<Activity size={17} />} label="Monitoring host" value={snapshot?.total_agents ? `${fmt(snapshot.online_agents)} agent aktif` : 'Belum ada heartbeat'} /><SummaryLink to="/security" icon={<Shield size={17} />} label="Event keamanan" value="Buka event terbaru" /><SummaryLink to="/backups" icon={<Database size={17} />} label="Cadangan lab" value="Periksa eksekusi terakhir" /><SummaryLink to="/reports" icon={<ArrowDownToLine size={17} />} label="Laporan" value="Atur rentang analisis" /></div>
       </Panel>

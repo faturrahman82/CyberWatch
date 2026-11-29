@@ -170,9 +170,9 @@ function normalizePve(responses: Record<string, unknown>) {
   const cpuRaw = finite(nodeStatus?.cpu);
   const sensorsSource = record(thermal?.sensors) ?? {};
   const sensors = Object.fromEntries(Object.entries(sensorsSource).slice(0, 20).map(([name, value]) => [safeText(name, 40) ?? "sensor", finite(value)]));
-  const clusterResources = Array.isArray(cluster) ? cluster.slice(0, 100).flatMap((entry) => {
+  const clusterResources = Array.isArray(cluster) ? cluster.flatMap((entry) => {
     const resource = record(entry);
-    if (!resource || !["node", "lxc", "qemu"].includes(String(resource.type))) return [];
+    if (!resource || !safeText(resource.type, 16) || !safeText(resource.id, 100)) return [];
     return [{
       id: safeText(resource.id, 100), type: safeText(resource.type, 16), node: safeText(resource.node, 64),
       name: safeText(resource.name, 120), status: safeText(resource.status, 32),
