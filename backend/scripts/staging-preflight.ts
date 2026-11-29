@@ -45,6 +45,8 @@ export function stagingPreflightFailures(env: Environment): string[] {
   const frontendOrigin = httpsOrigin(env.FRONTEND_ORIGIN);
   const database = databaseName(env.DATABASE_URL);
   const secret = env.SESSION_SECRET?.trim() ?? "";
+  const databaseCa = env.DATABASE_SSL_CA_BASE64?.trim() ?? "";
+  const databaseCaPem = databaseCa ? Buffer.from(databaseCa, "base64").toString("utf8") : "";
 
   if (env.NODE_ENV !== "production") failures.push("NODE_ENV harus production untuk build staging.");
   if (!frontend) failures.push("STAGING_BASE_URL harus origin HTTPS staging tanpa path atau kredensial.");
@@ -53,6 +55,7 @@ export function stagingPreflightFailures(env: Environment): string[] {
   if (env.SESSION_SECURE !== "true") failures.push("SESSION_SECURE harus true.");
   if (secret.length < 48 || new Set(secret).size < 12) failures.push("SESSION_SECRET perlu minimal 48 karakter dengan variasi yang cukup.");
   if (!database.valid) failures.push("DATABASE_URL harus berisi URL MySQL staging dengan nama user dan password.");
+  if (!databaseCaPem.includes("-----BEGIN CERTIFICATE-----")) failures.push("DATABASE_SSL_CA_BASE64 harus berisi CA PEM database staging dalam format base64.");
   if (!database.name || reservedDatabases.has(database.name)) failures.push("Database staging harus terpisah dari seluruh database bgcw lab/test lokal.");
   if (!database.name || env.STAGING_DATABASE_NAME !== database.name) failures.push("STAGING_DATABASE_NAME harus sama dengan database di DATABASE_URL.");
   if (!env.HMON_API_KEY?.trim()) failures.push("HMON_API_KEY belum diisi pada secret environment staging.");

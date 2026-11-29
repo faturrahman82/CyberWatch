@@ -174,6 +174,12 @@ Buka `http://127.0.0.1:5173`. API health tersedia di `http://127.0.0.1:4000/heal
 - Uji pemulihan dibatasi ke `bgcw_recovery`; data utama tidak dipakai sebagai target restore.
 - Mode live dan demo terpisah. Data demo tidak mencampur telemetry provider.
 
+## Deployment Vercel
+
+Aiven MySQL 8.4.11 dipakai sebagai database staging. Koneksi remote wajib memakai TLS dan CA Aiven. Backend menerima `DATABASE_SSL_CA_PATH` untuk CA PEM lokal atau `DATABASE_SSL_CA_BASE64` untuk environment deployment; migrasi staging lokal memakai `STAGING_DATABASE_URL` dan `STAGING_DATABASE_SSL_CA_PATH`. Nilai koneksi dan CA aktif tidak disimpan dalam Git.
+
+Build FE dan BE lokal sudah lulus. Project Vercel CyberWatch belum dibuat; penyesuaian Express serverless, proses collector/backup yang persisten, object storage backup, environment Production, dan pemeriksaan health deployment masih menjadi release gate.
+
 Jangan menaruh token, API key, password, file `.env`, konfigurasi agent aktif, atau backup di source code, README, issue publik, maupun screenshot.
 
 ## Pemeriksaan

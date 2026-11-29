@@ -9,6 +9,7 @@ const validEnvironment: Record<string, string> = {
   SESSION_SECURE: "true",
   SESSION_SECRET: "A9kLm2PqR5tUv8WxY1zBc4De7FgHi0JkNo3pQr6StUv9Xy2Za5Bc8De1Fg4",
   DATABASE_URL: "mysql://stage_user:stage_password@mysql.example:3306/cyberwatch_staging",
+  DATABASE_SSL_CA_BASE64: Buffer.from("-----BEGIN CERTIFICATE-----\nlocal-test-ca\n-----END CERTIFICATE-----").toString("base64"),
   STAGING_DATABASE_NAME: "cyberwatch_staging",
   HMON_API_KEY: "local-test-hmps-key",
   HMON_BASE_URL: "https://monitoring.example.com/api/monitor/v1",
@@ -57,5 +58,10 @@ describe("staging preflight", () => {
     ]));
     expect(failures.join(" ")).not.toContain(validEnvironment.HMON_API_KEY);
     expect(failures.join(" ")).not.toContain(validEnvironment.PROXMOX_API_TOKEN);
+  });
+
+  it("requires a base64 PEM CA bundle for the remote database", () => {
+    const failures = stagingPreflightFailures({ ...validEnvironment, DATABASE_SSL_CA_BASE64: "" });
+    expect(failures).toEqual(expect.arrayContaining([expect.stringContaining("DATABASE_SSL_CA_BASE64")]));
   });
 });

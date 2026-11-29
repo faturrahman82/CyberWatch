@@ -15,6 +15,8 @@
     "db:migrate:dev": "tsx scripts/prisma-command.ts migrate dev development",
     "db:migrate:deploy": "tsx scripts/prisma-command.ts migrate deploy lab",
     "db:migrate:status": "tsx scripts/prisma-command.ts migrate status lab",
+    "db:migrate:staging": "tsx scripts/prisma-command.ts migrate deploy staging",
+    "db:migrate:staging:status": "tsx scripts/prisma-command.ts migrate status staging",
     "db:studio": "prisma studio",
     "db:seed": "tsx prisma/seed.ts",
     "setup:admin": "tsx scripts/create-admin.ts",
