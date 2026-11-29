@@ -1,0 +1,53 @@
+# Environment variables and local credentials
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+**/.local-admin.txt
+**/agent/config.json
+**/secrets/
+**/credentials/
+**/*-credentials*.json
+**/service-account*.json
+**/.npmrc
+
+# Local databases, backup files, and temporary MySQL credentials
+**/storage/
+**/.mysql-*.cnf
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+
+# Dependencies and generated build output
+**/node_modules/
+**/dist/
+**/coverage/
+**/src/generated/
+**/*.tsbuildinfo
+**/.vite/
+**/.cache/
+**/.turbo/
+**/.venv/
+**/venv/
+**/__pycache__/
+**/*.py[cod]
+
+# Test output and local deployment state
+**/playwright-report/
+**/test-results/
+**/.vercel/
+/.vercel/
+/evidence/
+
+# Logs and operating system files
+**/*.log
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Private source supplied for local integration setup
+/server-monitor-untuk-teman.md

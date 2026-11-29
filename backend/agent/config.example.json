@@ -1,0 +1,6 @@
+{
+  "api_url": "http://127.0.0.1:4000",
+  "token": "cw_agent_replace-after-enrollment",
+  "interval_seconds": 15,
+  "probes": ["mysql_laragon", "cyberwatch_api"]
+}

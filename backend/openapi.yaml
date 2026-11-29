@@ -1,0 +1,200 @@
+openapi: 3.1.0
+info:
+  title: BHUMI GARUDA CyberWatch API
+  version: 1.0.0
+  description: Kontrak REST untuk penggunaan laboratorium CyberWatch. Data berasal dari lingkungan live lab atau lingkungan demo yang terpisah.
+servers:
+  - url: http://127.0.0.1:4000
+security:
+  - sessionCookie: []
+paths:
+  /health:
+    get:
+      security: []
+      summary: Status API dan koneksi database
+      responses:
+        '200': { description: API dan database tersedia }
+        '503': { description: Database tidak tersedia }
+  /api/v1/csrf:
+    get:
+      security: []
+      summary: Ambil token CSRF dan cookie sesi anonim
+      responses:
+        '200': { description: Token siap digunakan untuk login }
+  /api/v1/login:
+    post:
+      security: []
+      summary: Buat sesi operator
+      parameters:
+        - in: header
+          name: X-CSRF-Token
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, format: password }
+      responses:
+        '200': { description: Sesi berhasil dibuat }
+        '401': { description: Kredensial tidak cocok }
+        '422': { description: Input tidak valid }
+  /api/v1/logout:
+    post:
+      summary: Akhiri sesi
+      parameters:
+        - in: header
+          name: X-CSRF-Token
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Sesi berakhir }
+  /api/v1/me:
+    get:
+      summary: Profil pengguna dan lingkungan yang dapat dipilih
+      responses:
+        '200': { description: Profil aktif }
+        '401': { description: Sesi tidak berlaku }
+  /api/v1/environments:
+    get:
+      summary: Daftar sumber data live dan demo
+      responses:
+        '200': { description: Lingkungan aktif }
+  /api/v1/overview:
+    get:
+      summary: KPI dan sampel metrik untuk dashboard
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+      responses:
+        '200': { description: KPI dengan cakupan dan waktu pembaruan }
+  /api/v1/monitoring:
+    get:
+      summary: Status host, heartbeat, sampel metrik, dan probe layanan
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+      responses:
+        '200': { description: Status freshness agent dan layanan }
+  /api/v1/assets:
+    get:
+      summary: Inventaris aset aktif
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+        - { in: query, name: search, schema: { type: string } }
+        - { in: query, name: page, schema: { type: integer, minimum: 1 } }
+        - { in: query, name: page_size, schema: { type: integer, minimum: 1, maximum: 100 } }
+      responses:
+        '200': { description: Aset dan metadata pagination }
+    post:
+      summary: Buat aset live (ADM)
+      parameters:
+        - in: header
+          name: X-CSRF-Token
+          required: true
+          schema: { type: string }
+      responses:
+        '201': { description: Aset tersimpan }
+        '403': { description: Role atau CSRF tidak memenuhi syarat }
+  /api/v1/assets/{id}:
+    get:
+      summary: Detail aset, agent, layanan, dan metrik
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Detail aset }
+        '404': { description: Aset tidak ditemukan }
+    patch:
+      summary: Ubah atribut aset live (ADM)
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - in: header
+          name: X-CSRF-Token
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Aset diperbarui }
+        '409': { description: Nama aset bentrok }
+  /api/v1/events:
+    get:
+      summary: Event keamanan dengan actor dan metadata tersamarkan
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+        - { in: query, name: category, schema: { type: string } }
+      responses:
+        '200': { description: Event terfilter dan metadata pagination }
+  /api/v1/alerts:
+    get:
+      summary: Alert dengan severity, kondisi, dan triage terpisah
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+        - { in: query, name: status, schema: { type: string } }
+      responses:
+        '200': { description: Antrean alert }
+  /api/v1/incidents:
+    get:
+      summary: Antrean insiden
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+        - { in: query, name: status, schema: { type: string } }
+      responses:
+        '200': { description: Insiden pada lingkungan }
+    post:
+      summary: Catat insiden manual
+      responses:
+        '201': { description: Insiden dibuat }
+        '422': { description: Validasi atau scope tidak sesuai }
+  /api/v1/backup-jobs/{id}/runs:
+    post:
+      summary: Antrekan backup MySQL dengan sumber konfigurasi tetap
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        '202': { description: Record backup berstatus queued }
+  /api/v1/recovery-tests:
+    post:
+      summary: Antrekan restore backup terverifikasi ke bgcw_recovery saja
+      responses:
+        '202': { description: Uji pemulihan berstatus queued }
+        '409': { description: Backup belum terverifikasi }
+        '422': { description: Target restore tidak diizinkan }
+  /api/v1/reports:
+    get:
+      summary: KPI laporan dengan periode maksimal 90 hari
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+        - { in: query, name: from, schema: { type: string, format: date-time } }
+        - { in: query, name: to, schema: { type: string, format: date-time } }
+      responses:
+        '200': { description: KPI dan metadata cakupan }
+        '422': { description: Rentang tanggal tidak valid }
+  /api/v1/reports/export.csv:
+    get:
+      summary: Ekspor event tersanitasi sesuai environment dan periode
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+        - { in: query, name: from, schema: { type: string, format: date-time } }
+        - { in: query, name: to, schema: { type: string, format: date-time } }
+      responses:
+        '200': { description: CSV dengan mitigasi formula injection }
+  /api/v1/users:
+    get:
+      summary: Daftar akun (ADM)
+      responses:
+        '200': { description: Akun tanpa password hash }
+        '403': { description: Akses tidak diizinkan }
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: cyberwatch.sid
+  parameters:
+    environmentId:
+      in: query
+      name: environment_id
+      schema: { type: string, minLength: 26, maxLength: 26 }
+      description: Scope environment live/demo; default adalah environment live.

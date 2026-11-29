@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+agent/config.json
+.local-admin.txt
+storage/
+coverage/
+src/generated/
+*.log

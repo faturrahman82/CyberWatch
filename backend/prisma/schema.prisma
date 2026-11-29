@@ -1,0 +1,466 @@
+generator client {
+  provider   = "prisma-client"
+  output     = "../src/generated/prisma"
+  engineType = "client"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+model Role {
+  id        BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
+  key       String   @unique @db.VarChar(8)
+  label     String   @db.VarChar(64)
+  users     User[]
+  createdAt DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  @@map("roles")
+}
+
+model Environment {
+  id        BigInt    @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId  String    @unique @map("public_id") @db.Char(26)
+  name      String    @unique @db.VarChar(100)
+  source    String    @map("source_type") @db.VarChar(16)
+  active    Boolean   @default(true)
+  assets    Asset[]
+  alerts    Alert[]
+  incidents Incident[]
+  events    SecurityEvent[]
+  auditLogs AuditLog[]
+  createdAt DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.DateTime(3)
+  @@index([source, active])
+  @@map("environments")
+}
+
+model User {
+  id              BigInt               @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId        String               @unique @map("public_id") @db.Char(26)
+  name            String               @db.VarChar(120)
+  email           String               @unique @map("normalized_email") @db.VarChar(254)
+  passwordHash    String               @map("password_hash") @db.VarChar(255)
+  active          Boolean              @default(true)
+  roleId          BigInt               @map("role_id") @db.UnsignedBigInt
+  role            Role                 @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  ownedAssets     Asset[]              @relation("AssetOwner")
+  sessions        Session[]
+  triagedAlerts   Alert[]              @relation("AlertTriager")
+  ownedIncidents  Incident[]           @relation("IncidentOwner")
+  reportedCases   Incident[]           @relation("IncidentReporter")
+  activities      IncidentActivity[]
+  evidence        IncidentEvidence[]
+  createdRules    DetectionRule[]
+  modifiedRules   RuleVersion[]
+  backupJobs      BackupJob[]
+  requestedTests  RecoveryTest[]
+  auditLogs       AuditLog[]
+  settingsChanged AppSetting[]
+  createdAt       DateTime             @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt       DateTime             @updatedAt @map("updated_at") @db.DateTime(3)
+  @@index([roleId, active])
+  @@map("users")
+}
+
+model Session {
+  sidHash   String   @id @map("sid_hash") @db.Char(64)
+  userId    BigInt?  @map("user_id") @db.UnsignedBigInt
+  user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  data      Json
+  expiresAt DateTime @map("expires_at") @db.DateTime(3)
+  lastSeen  DateTime @default(now()) @map("last_seen_at") @db.DateTime(3)
+  createdAt DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  @@index([expiresAt])
+  @@index([userId])
+  @@map("sessions")
+}
+
+model Asset {
+  id           BigInt          @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId     String          @unique @map("public_id") @db.Char(26)
+  environmentId BigInt         @map("environment_id") @db.UnsignedBigInt
+  environment  Environment     @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  name         String          @db.VarChar(120)
+  type         String          @db.VarChar(32)
+  criticality  String          @db.VarChar(16)
+  location     String?         @db.VarChar(120)
+  ownerId      BigInt?         @map("owner_id") @db.UnsignedBigInt
+  owner        User?           @relation("AssetOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  archivedAt   DateTime?       @map("archived_at") @db.DateTime(3)
+  services     Service[]
+  agents       Agent[]
+  metrics      ServerMetric[]
+  alerts       Alert[]
+  events       SecurityEvent[]
+  incidents    IncidentAsset[]
+  backupJobs   BackupJob[]
+  createdAt    DateTime        @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt    DateTime        @updatedAt @map("updated_at") @db.DateTime(3)
+  @@unique([environmentId, name])
+  @@index([environmentId, archivedAt])
+  @@map("assets")
+}
+
+model Service {
+  id              BigInt         @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId        String         @unique @map("public_id") @db.Char(26)
+  assetId         BigInt         @map("asset_id") @db.UnsignedBigInt
+  asset           Asset          @relation(fields: [assetId], references: [id], onDelete: Restrict)
+  name            String         @db.VarChar(120)
+  probeConfigKey  String         @map("probe_config_key") @db.VarChar(64)
+  active          Boolean        @default(true)
+  checks          ServiceCheck[]
+  createdAt       DateTime       @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt       DateTime       @updatedAt @map("updated_at") @db.DateTime(3)
+  @@unique([assetId, probeConfigKey])
+  @@index([assetId, active])
+  @@map("services")
+}
+
+model Agent {
+  id                    BigInt         @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId              String         @unique @map("public_id") @db.Char(26)
+  assetId               BigInt         @map("asset_id") @db.UnsignedBigInt
+  asset                 Asset          @relation(fields: [assetId], references: [id], onDelete: Restrict)
+  name                  String         @db.VarChar(120)
+  credentialHash        String         @unique @map("credential_hash") @db.Char(64)
+  tokenPrefix           String         @map("token_prefix") @db.VarChar(12)
+  revokedAt             DateTime?      @map("revoked_at") @db.DateTime(3)
+  lastReceivedAt        DateTime?      @map("last_received_at") @db.DateTime(3)
+  lastFreshHeartbeatAt  DateTime?      @map("last_fresh_heartbeat_at") @db.DateTime(3)
+  metrics               ServerMetric[]
+  heartbeats            AgentHeartbeat[]
+  createdAt             DateTime       @default(now()) @map("created_at") @db.DateTime(3)
+  @@index([assetId, revokedAt])
+  @@map("agents")
+}
+
+model ServerMetric {
+  id         BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
+  assetId    BigInt   @map("asset_id") @db.UnsignedBigInt
+  asset      Asset    @relation(fields: [assetId], references: [id], onDelete: Restrict)
+  agentId    BigInt   @map("agent_id") @db.UnsignedBigInt
+  agent      Agent    @relation(fields: [agentId], references: [id], onDelete: Restrict)
+  eventId    String   @map("event_id") @db.VarChar(100)
+  observedAt DateTime @map("observed_at") @db.DateTime(3)
+  receivedAt DateTime @default(now()) @map("received_at") @db.DateTime(3)
+  cpuPct     Decimal? @map("cpu_pct") @db.Decimal(5, 2)
+  ramPct     Decimal? @map("ram_pct") @db.Decimal(5, 2)
+  diskPct    Decimal? @map("disk_pct") @db.Decimal(5, 2)
+  diskMount  String?  @map("disk_mount") @db.VarChar(255)
+  uptimeS    BigInt?  @map("uptime_s") @db.UnsignedBigInt
+  @@unique([agentId, eventId])
+  @@index([assetId, observedAt])
+  @@map("server_metrics")
+}
+
+model AgentHeartbeat {
+  id         BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
+  agentId    BigInt   @map("agent_id") @db.UnsignedBigInt
+  agent      Agent    @relation(fields: [agentId], references: [id], onDelete: Restrict)
+  eventId    String   @map("event_id") @db.VarChar(100)
+  observedAt DateTime @map("observed_at") @db.DateTime(3)
+  receivedAt DateTime @default(now()) @map("received_at") @db.DateTime(3)
+  @@unique([agentId, eventId])
+  @@index([agentId, observedAt])
+  @@map("agent_heartbeats")
+}
+
+model ServiceCheck {
+  id         BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
+  serviceId  BigInt   @map("service_id") @db.UnsignedBigInt
+  service    Service  @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  eventId    String   @map("event_id") @db.VarChar(100)
+  observedAt DateTime @map("observed_at") @db.DateTime(3)
+  receivedAt DateTime @default(now()) @map("received_at") @db.DateTime(3)
+  result     String   @db.VarChar(16)
+  latencyMs  Int?     @map("latency_ms") @db.UnsignedInt
+  reasonCode String?  @map("reason_code") @db.VarChar(64)
+  @@unique([serviceId, eventId])
+  @@index([serviceId, observedAt])
+  @@map("service_checks")
+}
+
+model SecurityEvent {
+  id            BigInt      @id @default(autoincrement()) @db.UnsignedBigInt
+  environmentId BigInt      @map("environment_id") @db.UnsignedBigInt
+  environment   Environment @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  assetId       BigInt?     @map("asset_id") @db.UnsignedBigInt
+  asset         Asset?      @relation(fields: [assetId], references: [id], onDelete: SetNull)
+  source        String      @db.VarChar(32)
+  eventId       String      @map("event_id") @db.VarChar(100)
+  category      String      @db.VarChar(64)
+  actorRef      String?     @map("actor_ref_redacted") @db.VarChar(160)
+  observedAt    DateTime    @map("observed_at") @db.DateTime(3)
+  receivedAt    DateTime    @default(now()) @map("received_at") @db.DateTime(3)
+  metadata      Json?
+  @@unique([environmentId, source, eventId])
+  @@index([environmentId, observedAt, category])
+  @@map("security_events")
+}
+
+model DetectionRule {
+  id          BigInt       @id @default(autoincrement()) @db.UnsignedBigInt
+  key         String       @unique @db.VarChar(64)
+  name        String       @db.VarChar(120)
+  category    String       @db.VarChar(64)
+  enabled     Boolean      @default(true)
+  config      Json
+  version     Int          @default(1) @db.UnsignedInt
+  modifiedBy  BigInt?      @map("modified_by") @db.UnsignedBigInt
+  modifier    User?        @relation(fields: [modifiedBy], references: [id], onDelete: SetNull)
+  versions    RuleVersion[]
+  alerts      Alert[]
+  createdAt   DateTime     @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt   DateTime     @updatedAt @map("updated_at") @db.DateTime(3)
+  @@index([category, enabled])
+  @@map("detection_rules")
+}
+
+model RuleVersion {
+  id         BigInt        @id @default(autoincrement()) @db.UnsignedBigInt
+  ruleId     BigInt        @map("rule_id") @db.UnsignedBigInt
+  rule       DetectionRule @relation(fields: [ruleId], references: [id], onDelete: Restrict)
+  version    Int           @db.UnsignedInt
+  config     Json
+  changedBy  BigInt?       @map("changed_by") @db.UnsignedBigInt
+  changer    User?         @relation(fields: [changedBy], references: [id], onDelete: SetNull)
+  changedAt  DateTime      @default(now()) @map("changed_at") @db.DateTime(3)
+  @@unique([ruleId, version])
+  @@map("rule_versions")
+}
+
+model Alert {
+  id             BigInt      @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId       String      @unique @map("public_id") @db.Char(26)
+  environmentId  BigInt      @map("environment_id") @db.UnsignedBigInt
+  environment    Environment @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  assetId        BigInt?     @map("asset_id") @db.UnsignedBigInt
+  asset          Asset?      @relation(fields: [assetId], references: [id], onDelete: SetNull)
+  ruleId         BigInt      @map("rule_id") @db.UnsignedBigInt
+  rule           DetectionRule @relation(fields: [ruleId], references: [id], onDelete: Restrict)
+  ruleVersion    Int         @map("rule_version") @db.UnsignedInt
+  episodeKey     String      @map("episode_key") @db.VarChar(128)
+  severity       String      @db.VarChar(16)
+  triageStatus   String      @map("triage_status") @db.VarChar(24)
+  conditionState String      @map("condition_state") @db.VarChar(16)
+  firstSeenAt    DateTime    @map("first_seen_at") @db.DateTime(3)
+  lastSeenAt     DateTime    @map("last_seen_at") @db.DateTime(3)
+  eventCount     BigInt      @default(1) @map("event_count") @db.UnsignedBigInt
+  resolvedAt     DateTime?   @map("resolved_at") @db.DateTime(3)
+  triagedBy      BigInt?     @map("triaged_by") @db.UnsignedBigInt
+  triager        User?       @relation("AlertTriager", fields: [triagedBy], references: [id], onDelete: SetNull)
+  reason         String?     @db.VarChar(500)
+  version        Int         @default(1) @db.UnsignedInt
+  incidents      IncidentAlert[]
+  createdAt      DateTime    @default(now()) @map("created_at") @db.DateTime(3)
+  @@index([environmentId, triageStatus, lastSeenAt])
+  @@index([assetId, conditionState])
+  @@index([ruleId, episodeKey, conditionState])
+  @@unique([ruleId, episodeKey])
+  @@map("alerts")
+}
+
+model Incident {
+  id               BigInt             @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId         String             @unique @map("public_id") @db.Char(26)
+  environmentId    BigInt             @map("environment_id") @db.UnsignedBigInt
+  environment      Environment        @relation(fields: [environmentId], references: [id], onDelete: Restrict)
+  title            String             @db.VarChar(200)
+  category         String             @db.VarChar(64)
+  severity         String             @db.VarChar(16)
+  severityReason   String             @map("severity_reason") @db.VarChar(500)
+  status           String             @db.VarChar(24)
+  ownerId          BigInt?            @map("owner_id") @db.UnsignedBigInt
+  owner            User?              @relation("IncidentOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  reportedBy       BigInt             @map("reported_by") @db.UnsignedBigInt
+  reporter         User               @relation("IncidentReporter", fields: [reportedBy], references: [id], onDelete: Restrict)
+  detectedAt       DateTime?          @map("detected_at") @db.DateTime(3)
+  firstResponseAt  DateTime?          @map("first_response_at") @db.DateTime(3)
+  resolvedAt       DateTime?          @map("resolved_at") @db.DateTime(3)
+  closedAt         DateTime?          @map("closed_at") @db.DateTime(3)
+  version          Int                @default(1) @db.UnsignedInt
+  assets           IncidentAsset[]
+  alerts           IncidentAlert[]
+  activities       IncidentActivity[]
+  evidence         IncidentEvidence[]
+  recoveryTests    RecoveryTest[]
+  createdAt        DateTime           @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt        DateTime           @updatedAt @map("updated_at") @db.DateTime(3)
+  @@index([environmentId, status, updatedAt])
+  @@index([ownerId, status])
+  @@map("incidents")
+}
+
+model IncidentAsset {
+  incidentId BigInt   @map("incident_id") @db.UnsignedBigInt
+  incident   Incident @relation(fields: [incidentId], references: [id], onDelete: Restrict)
+  assetId    BigInt   @map("asset_id") @db.UnsignedBigInt
+  asset      Asset    @relation(fields: [assetId], references: [id], onDelete: Restrict)
+  @@id([incidentId, assetId])
+  @@map("incident_assets")
+}
+
+model IncidentAlert {
+  incidentId BigInt   @map("incident_id") @db.UnsignedBigInt
+  incident   Incident @relation(fields: [incidentId], references: [id], onDelete: Restrict)
+  alertId    BigInt   @map("alert_id") @db.UnsignedBigInt
+  alert      Alert    @relation(fields: [alertId], references: [id], onDelete: Restrict)
+  createdAt  DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  @@id([incidentId, alertId])
+  @@map("incident_alerts")
+}
+
+model IncidentActivity {
+  id            BigInt     @id @default(autoincrement()) @db.UnsignedBigInt
+  incidentId    BigInt     @map("incident_id") @db.UnsignedBigInt
+  incident      Incident   @relation(fields: [incidentId], references: [id], onDelete: Restrict)
+  actorId       BigInt     @map("actor_id") @db.UnsignedBigInt
+  actor         User       @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  action        String     @db.VarChar(48)
+  fromStatus    String?    @map("from_status") @db.VarChar(24)
+  toStatus      String?    @map("to_status") @db.VarChar(24)
+  reason        String?    @db.VarChar(1000)
+  occurredAt    DateTime   @default(now()) @map("occurred_at") @db.DateTime(3)
+  @@index([incidentId, occurredAt])
+  @@map("incident_activities")
+}
+
+model IncidentEvidence {
+  id              BigInt        @id @default(autoincrement()) @db.UnsignedBigInt
+  incidentId      BigInt        @map("incident_id") @db.UnsignedBigInt
+  incident        Incident      @relation(fields: [incidentId], references: [id], onDelete: Restrict)
+  authorId        BigInt        @map("author_id") @db.UnsignedBigInt
+  author          User          @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  type            String        @db.VarChar(32) @map("evidence_type")
+  note            String?       @db.VarChar(1000) @map("note_redacted")
+  backupRecordId  BigInt?       @map("backup_record_id") @db.UnsignedBigInt
+  backupRecord    BackupRecord? @relation(fields: [backupRecordId], references: [id], onDelete: Restrict)
+  recoveryTestId  BigInt?       @map("recovery_test_id") @db.UnsignedBigInt
+  recoveryTest    RecoveryTest? @relation(fields: [recoveryTestId], references: [id], onDelete: Restrict)
+  createdAt       DateTime      @default(now()) @map("created_at") @db.DateTime(3)
+  @@index([incidentId, createdAt])
+  @@index([backupRecordId])
+  @@index([recoveryTestId])
+  @@map("incident_evidence")
+}
+
+model BackupJob {
+  id              BigInt         @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId        String         @unique @map("public_id") @db.Char(26)
+  assetId         BigInt         @map("asset_id") @db.UnsignedBigInt
+  asset           Asset          @relation(fields: [assetId], references: [id], onDelete: Restrict)
+  ownerId         BigInt?        @map("owner_id") @db.UnsignedBigInt
+  owner           User?          @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  sourceConfigKey String         @map("source_config_key") @db.VarChar(48)
+  schedule        String         @db.VarChar(64)
+  graceMinutes    Int            @map("grace_minutes") @db.UnsignedInt
+  targetRtoS      Int            @map("target_rto_s") @db.UnsignedInt
+  targetRpoS      Int            @map("target_rpo_s") @db.UnsignedInt
+  retentionDays   Int            @map("retention_days") @db.UnsignedInt
+  enabled         Boolean        @default(true)
+  records         BackupRecord[]
+  createdAt       DateTime       @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt       DateTime       @updatedAt @map("updated_at") @db.DateTime(3)
+  @@index([enabled, assetId])
+  @@map("backup_jobs")
+}
+
+model BackupRecord {
+  id                  BigInt        @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId            String        @unique @map("public_id") @db.Char(26)
+  jobId               BigInt        @map("job_id") @db.UnsignedBigInt
+  job                 BackupJob     @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  runId               String        @map("run_id") @db.VarChar(64)
+  status              String        @db.VarChar(24)
+  verificationStatus  String        @map("verification_status") @db.VarChar(24)
+  startedAt           DateTime      @map("started_at") @db.DateTime(3)
+  finishedAt          DateTime?     @map("finished_at") @db.DateTime(3)
+  recoveryPointAt     DateTime?     @map("recovery_point_at") @db.DateTime(3)
+  storageKey          String?       @map("storage_key") @db.VarChar(255)
+  byteSize            BigInt?       @map("byte_size") @db.UnsignedBigInt
+  sha256              String?       @db.Char(64)
+  errorCode           String?       @map("error_code") @db.VarChar(64)
+  tests               RecoveryTest[]
+  incidentEvidence    IncidentEvidence[]
+  createdAt           DateTime      @default(now()) @map("created_at") @db.DateTime(3)
+  @@unique([jobId, runId])
+  @@index([jobId, startedAt])
+  @@map("backup_records")
+}
+
+model RecoveryTest {
+  id                 BigInt       @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId           String       @unique @map("public_id") @db.Char(26)
+  backupRecordId     BigInt       @map("backup_record_id") @db.UnsignedBigInt
+  backupRecord       BackupRecord @relation(fields: [backupRecordId], references: [id], onDelete: Restrict)
+  requestedBy        BigInt       @map("requested_by") @db.UnsignedBigInt
+  requester          User         @relation(fields: [requestedBy], references: [id], onDelete: Restrict)
+  incidentId         BigInt?      @map("incident_id") @db.UnsignedBigInt
+  incident           Incident?    @relation(fields: [incidentId], references: [id], onDelete: SetNull)
+  incidentEvidence   IncidentEvidence[]
+  targetConfigKey    String       @map("target_config_key") @db.VarChar(48)
+  status             String       @db.VarChar(24)
+  startedAt          DateTime?    @map("started_at") @db.DateTime(3)
+  disruptionAt       DateTime?    @map("disruption_at") @db.DateTime(3)
+  recoveryPointAt     DateTime?    @map("recovery_point_at") @db.DateTime(3)
+  verifiedAt         DateTime?    @map("verified_at") @db.DateTime(3)
+  targetRtoS          Int          @map("target_rto_s") @db.UnsignedInt
+  targetRpoS          Int          @map("target_rpo_s") @db.UnsignedInt
+  actualRecoveryS     Int?         @map("actual_recovery_s") @db.UnsignedInt
+  actualDataGapS      Int?         @map("actual_data_gap_s") @db.UnsignedInt
+  outcome             String?      @db.VarChar(24)
+  evidence            Json?
+  createdAt           DateTime     @default(now()) @map("created_at") @db.DateTime(3)
+  @@index([status, startedAt])
+  @@map("recovery_tests")
+}
+
+model AuditLog {
+  id            BigInt       @id @default(autoincrement()) @db.UnsignedBigInt
+  environmentId BigInt?      @map("environment_id") @db.UnsignedBigInt
+  environment   Environment? @relation(fields: [environmentId], references: [id], onDelete: SetNull)
+  actorType     String       @map("actor_type") @db.VarChar(24)
+  actorId       BigInt?      @map("actor_id") @db.UnsignedBigInt
+  actor         User?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  action        String       @db.VarChar(80)
+  targetType    String?      @map("target_type") @db.VarChar(48)
+  targetId      String?      @map("target_id") @db.VarChar(64)
+  result        String       @db.VarChar(24)
+  occurredAt    DateTime     @default(now()) @map("occurred_at") @db.DateTime(3)
+  correlationId String       @map("correlation_id") @db.VarChar(64)
+  metadata      Json?
+  @@index([occurredAt])
+  @@index([action, occurredAt])
+  @@index([targetType, targetId])
+  @@index([correlationId])
+  @@map("audit_logs")
+}
+
+model BackgroundJob {
+  id          BigInt    @id @default(autoincrement()) @db.UnsignedBigInt
+  publicId    String    @unique @map("public_id") @db.Char(26)
+  jobType     String    @map("job_type") @db.VarChar(48)
+  payload     Json
+  status      String    @db.VarChar(24)
+  attempts    Int       @default(0) @db.UnsignedInt
+  availableAt DateTime  @map("available_at") @db.DateTime(3)
+  lockedUntil DateTime? @map("locked_until") @db.DateTime(3)
+  lockedBy    String?   @map("locked_by") @db.VarChar(64)
+  startedAt   DateTime? @map("started_at") @db.DateTime(3)
+  finishedAt  DateTime? @map("finished_at") @db.DateTime(3)
+  result      Json?
+  errorCode   String?   @map("error_code") @db.VarChar(64)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  @@index([status, availableAt])
+  @@map("background_jobs")
+}
+
+model AppSetting {
+  key       String   @id @db.VarChar(80)
+  value     Json
+  updatedBy BigInt?  @map("updated_by") @db.UnsignedBigInt
+  editor    User?    @relation(fields: [updatedBy], references: [id], onDelete: SetNull)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+  @@map("app_settings")
+}

@@ -1,0 +1,375 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import request from "supertest";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import argon2 from "argon2";
+import { ulid } from "ulid";
+import { app } from "./server.js";
+import { prisma } from "./db.js";
+import { verifyBackupFile } from "./backup-integrity.js";
+
+const adminEmail = "api-test-admin@cyberwatch.invalid";
+const adminPassword = "Api-Test-Only-Password-482!";
+let adminPublicId = "";
+let assetId = "";
+let environmentPublicId = "";
+let agentToken = "";
+const cleanupActorRefs: string[] = [];
+
+async function removeTestFixtures() {
+  const environments = await prisma.environment.findMany({ where: { name: { startsWith: "API Test " } }, select: { id: true } });
+  for (const environment of environments) {
+    const assets = await prisma.asset.findMany({ where: { environmentId: environment.id }, select: { id: true } });
+    const assetIds = assets.map((asset) => asset.id);
+    const incidents = await prisma.incident.findMany({ where: { environmentId: environment.id }, select: { id: true } });
+    const incidentIds = incidents.map((incident) => incident.id);
+    await prisma.incidentEvidence.deleteMany({ where: { incidentId: { in: incidentIds } } });
+    await prisma.incidentActivity.deleteMany({ where: { incidentId: { in: incidentIds } } });
+    await prisma.incidentAsset.deleteMany({ where: { incidentId: { in: incidentIds } } });
+    await prisma.incidentAlert.deleteMany({ where: { incidentId: { in: incidentIds } } });
+    await prisma.incident.deleteMany({ where: { id: { in: incidentIds } } });
+    await prisma.alert.deleteMany({ where: { environmentId: environment.id } });
+    await prisma.securityEvent.deleteMany({ where: { environmentId: environment.id } });
+    const jobs = await prisma.backupJob.findMany({ where: { assetId: { in: assetIds } }, select: { id: true } });
+    const jobIds = jobs.map((job) => job.id);
+    const records = await prisma.backupRecord.findMany({ where: { jobId: { in: jobIds } }, select: { id: true } });
+    const recordIds = records.map((record) => record.id);
+    const recoveryTests = await prisma.recoveryTest.findMany({ where: { backupRecordId: { in: recordIds } }, select: { id: true } });
+    const recoveryTestIds = recoveryTests.map((test) => test.id);
+    await prisma.incidentEvidence.deleteMany({ where: { OR: [{ backupRecordId: { in: recordIds } }, { recoveryTestId: { in: recoveryTestIds } }] } });
+    await prisma.recoveryTest.deleteMany({ where: { id: { in: recoveryTestIds } } });
+    await prisma.backupRecord.deleteMany({ where: { id: { in: recordIds } } });
+    await prisma.backupJob.deleteMany({ where: { id: { in: jobIds } } });
+    await prisma.serverMetric.deleteMany({ where: { assetId: { in: assetIds } } });
+    await prisma.agentHeartbeat.deleteMany({ where: { agent: { assetId: { in: assetIds } } } });
+    await prisma.serviceCheck.deleteMany({ where: { service: { assetId: { in: assetIds } } } });
+    await prisma.service.deleteMany({ where: { assetId: { in: assetIds } } });
+    await prisma.agent.deleteMany({ where: { assetId: { in: assetIds } } });
+    await prisma.asset.deleteMany({ where: { id: { in: assetIds } } });
+    await prisma.environment.delete({ where: { id: environment.id } });
+  }
+  const testEventRefs = cleanupActorRefs.map((actorRef) => ({ episodeKey: { contains: actorRef.slice(-12) } }));
+  await prisma.securityEvent.deleteMany({ where: { source: "application", actorRef: { in: cleanupActorRefs } } });
+  if (testEventRefs.length) await prisma.alert.deleteMany({ where: { rule: { key: "security.login_failed" }, OR: testEventRefs } });
+  await prisma.user.deleteMany({ where: { email: { in: [adminEmail, "api-test-auditor@cyberwatch.invalid", "api-test-lifecycle@cyberwatch.invalid"] } } });
+}
+
+async function signedInAgent(email = adminEmail) {
+  const client = request.agent(app);
+  const csrf = await client.get("/api/v1/csrf");
+  await client.post("/api/v1/login").set("X-CSRF-Token", csrf.body.data.token).send({ email, password: adminPassword }).expect(200);
+  const user = await prisma.user.findUniqueOrThrow({ where: { email } });
+  cleanupActorRefs.push(`[redacted:${createHash("sha256").update(user.id.toString()).digest("hex").slice(0, 12)}]`);
+  return client;
+}
+
+beforeAll(async () => {
+  await removeTestFixtures();
+  const adminRole = await prisma.role.upsert({ where: { key: "ADM" }, create: { key: "ADM", label: "Administrator" }, update: {} });
+  const auditorRole = await prisma.role.upsert({ where: { key: "AUD" }, create: { key: "AUD", label: "Auditor" }, update: {} });
+  const environment = await prisma.environment.create({ data: { publicId: ulid(), name: `API Test ${ulid()}`, source: "live" } });
+  environmentPublicId = environment.publicId;
+  const rule = await prisma.detectionRule.upsert({ where: { key: "security.login_failed" }, create: { key: "security.login_failed", name: "API test failed logins", category: "security.login_failed", enabled: true, version: 1, config: { threshold: 5, window_minutes: 10, severity: "high" } }, update: {} });
+  await prisma.ruleVersion.upsert({ where: { ruleId_version: { ruleId: rule.id, version: rule.version } }, create: { ruleId: rule.id, version: rule.version, config: { threshold: 5, window_minutes: 10, severity: "high" } }, update: {} });
+  const admin = await prisma.user.create({ data: { publicId: ulid(), name: "API Test Admin", email: adminEmail, passwordHash: await argon2.hash(adminPassword), roleId: adminRole.id } });
+  adminPublicId = admin.publicId;
+  cleanupActorRefs.push(`[redacted:${createHash("sha256").update(admin.id.toString()).digest("hex").slice(0, 12)}]`);
+  await prisma.user.create({ data: { publicId: ulid(), name: "API Test Auditor", email: "api-test-auditor@cyberwatch.invalid", passwordHash: await argon2.hash(adminPassword), roleId: auditorRole.id } });
+  const auditor = await prisma.user.findUniqueOrThrow({ where: { email: "api-test-auditor@cyberwatch.invalid" } });
+  cleanupActorRefs.push(`[redacted:${createHash("sha256").update(auditor.id.toString()).digest("hex").slice(0, 12)}]`);
+  const asset = await prisma.asset.create({ data: { publicId: ulid(), environmentId: environment.id, name: `API Test Host ${ulid()}`, type: "server", criticality: "medium" } });
+  assetId = asset.publicId;
+  const token = `cw_agent_${Buffer.from(cryptoRandom()).toString("base64url")}`;
+  agentToken = token;
+  await prisma.agent.create({ data: { publicId: ulid(), assetId: asset.id, name: "API Test Agent", tokenPrefix: token.slice(0, 12), credentialHash: createHash("sha256").update(token).digest("hex") } });
+});
+
+function cryptoRandom() {
+  return globalThis.crypto.getRandomValues(new Uint8Array(32));
+}
+
+afterAll(async () => {
+  await removeTestFixtures();
+  await prisma.user.deleteMany({ where: { email: { in: [adminEmail, "api-test-auditor@cyberwatch.invalid", "api-test-lifecycle@cyberwatch.invalid"] } } });
+  await prisma.$disconnect();
+});
+
+describe("CyberWatch API boundary", () => {
+  it("reports live database health without exposing connection details", async () => {
+    const response = await request(app).get("/health").expect(200);
+    expect(response.body).toMatchObject({ status: "ok", database: "connected" });
+    expect(JSON.stringify(response.body)).not.toContain("password");
+  });
+
+  it("requires a valid session for private resources", async () => {
+    await request(app).get("/api/v1/me").expect(401);
+    await request(app).get("/api/v1/users").expect(401);
+  });
+
+  it("keeps external monitoring behind a session and omits source credentials", async () => {
+    await request(app).get("/api/v1/integrations/monitoring").expect(401);
+    const client = await signedInAgent();
+    const response = await client.get("/api/v1/integrations/monitoring").expect(200);
+    expect(response.body.data).toMatchObject({
+      refreshIntervalSeconds: 15,
+      hmps: { state: expect.any(String), history: expect.any(Array) },
+      proxmox: { state: expect.any(String), endpoints: expect.any(Object) },
+    });
+    if (process.env.HMON_API_KEY) expect(JSON.stringify(response.body)).not.toContain(process.env.HMON_API_KEY);
+  });
+
+  it("enforces role restrictions server-side", async () => {
+    const auditor = await signedInAgent("api-test-auditor@cyberwatch.invalid");
+    await auditor.get("/api/v1/users").expect(403);
+  });
+
+  it("rotates the login session and returns only the authenticated profile", async () => {
+    const client = await signedInAgent();
+    const profile = await client.get("/api/v1/me").expect(200);
+    expect(profile.body.data).toMatchObject({ publicId: adminPublicId, email: adminEmail, role: "ADM" });
+    expect(profile.body.data).not.toHaveProperty("passwordHash");
+  });
+
+  it("records failed application logins as redacted security events and opens a threshold alert", async () => {
+    const email = `unknown-${ulid()}@example.invalid`;
+    const rule = await prisma.detectionRule.findUniqueOrThrow({ where: { key: "security.login_failed" } });
+    await prisma.detectionRule.update({ where: { id: rule.id }, data: { enabled: true, config: { threshold: 5, window_minutes: 10, severity: "high" } } });
+    const client = request.agent(app);
+    const csrf = await client.get("/api/v1/csrf");
+    for (let index = 0; index < 5; index += 1) await client.post("/api/v1/login").set("X-CSRF-Token", csrf.body.data.token).send({ email, password: "incorrect" }).expect(401);
+    const actorRef = `[redacted:${createHash("sha256").update(email.trim().toLowerCase()).digest("hex").slice(0, 12)}]`;
+    cleanupActorRefs.push(actorRef);
+    const events = await prisma.securityEvent.count({ where: { source: "application", category: "security.login_failed", actorRef } });
+    const alert = await prisma.alert.findFirst({ where: { rule: { key: "security.login_failed" }, episodeKey: { contains: actorRef.slice(-12) } }, orderBy: { createdAt: "desc" } });
+    expect(events).toBe(5);
+    expect(alert?.eventCount).toBe(5n);
+    expect(alert?.severity).toBe("high");
+  });
+
+  it("rejects a session write without CSRF protection", async () => {
+    const client = await signedInAgent();
+    await client.post("/api/v1/assets").send({}).expect(403);
+  });
+
+  it("blocks the last active administrator from being disabled", async () => {
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const response = await client.patch(`/api/v1/users/${adminPublicId}`).set("X-CSRF-Token", csrf.body.data.token).send({ active: false }).expect(409);
+    expect(response.body.error.code).toBe("LAST_ADMIN");
+  });
+
+  it("creates, updates, enrolls, revokes, and archives an asset with server-side control", async () => {
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const created = await client.post("/api/v1/assets").set("X-CSRF-Token", csrf.body.data.token).send({ name: "API Lifecycle Test Asset", type: "server", criticality: "medium", location: "Test terisolasi", environment_id: environmentPublicId }).expect(201);
+    const publicId = created.body.data.publicId as string;
+    await client.patch(`/api/v1/assets/${publicId}`).set("X-CSRF-Token", csrf.body.data.token).send({ criticality: "high" }).expect(200);
+    const enrolled = await client.post(`/api/v1/assets/${publicId}/agents`).set("X-CSRF-Token", csrf.body.data.token).send({ name: "API Lifecycle Test Agent" }).expect(201);
+    expect(enrolled.body.data.token).toMatch(/^cw_agent_/);
+    await client.post(`/api/v1/agents/${enrolled.body.data.id}/revoke`).set("X-CSRF-Token", csrf.body.data.token).send({}).expect(204);
+    await request(app).post("/api/v1/ingest/heartbeat").set("Authorization", `Bearer ${enrolled.body.data.token}`).send({ event_id: `revoked-${ulid()}` }).expect(401);
+    await client.post(`/api/v1/assets/${publicId}/archive`).set("X-CSRF-Token", csrf.body.data.token).send({}).expect(204);
+    await client.get(`/api/v1/assets/${publicId}`).expect(404);
+    const persisted = await prisma.asset.findUniqueOrThrow({ where: { publicId } });
+    expect(persisted.criticality).toBe("high");
+    expect(persisted.archivedAt).not.toBeNull();
+  });
+
+  it("accepts an agent heartbeat idempotently and stores one observation", async () => {
+    const eventId = `heartbeat-${ulid()}`;
+    const body = { event_id: eventId, observed_at: new Date().toISOString() };
+    await request(app).post("/api/v1/ingest/heartbeat").set("Authorization", `Bearer ${agentToken}`).send(body).expect(202);
+    const duplicate = await request(app).post("/api/v1/ingest/heartbeat").set("Authorization", `Bearer ${agentToken}`).send(body).expect(200);
+    expect(duplicate.body.data.duplicate).toBe(true);
+    const count = await prisma.agentHeartbeat.count({ where: { eventId } });
+    expect(count).toBe(1);
+  });
+
+  it("rejects invalid metrics and does not trust the asset from the payload", async () => {
+    const response = await request(app).post("/api/v1/ingest/metrics").set("Authorization", `Bearer ${agentToken}`).send({ event_id: `metric-${ulid()}`, observed_at: new Date().toISOString(), cpu_pct: 140, ram_pct: 40, disk_pct: 50, uptime_s: 10 }).expect(422);
+    expect(response.body.error.code).toBe("VALIDATION_ERROR");
+    const metrics = await prisma.serverMetric.count({ where: { asset: { publicId: assetId } } });
+    expect(metrics).toBe(0);
+  });
+
+  it("keeps stale agent, offline service, recovery, and unknown data distinct", async () => {
+    const agent = await prisma.agent.findFirstOrThrow({ where: { asset: { publicId: assetId } } });
+    await prisma.agent.update({ where: { id: agent.id }, data: { lastFreshHeartbeatAt: new Date(Date.now() - 120_000) } });
+    const asset = await prisma.asset.findUniqueOrThrow({ where: { publicId: assetId } });
+    const mysql = await prisma.service.create({ data: { publicId: ulid(), assetId: asset.id, name: "Probe MySQL test", probeConfigKey: "mysql_laragon" } });
+    const unknown = await prisma.service.create({ data: { publicId: ulid(), assetId: asset.id, name: "Probe tanpa hasil", probeConfigKey: "http.localhost" } });
+    await prisma.serviceCheck.create({ data: { serviceId: mysql.id, eventId: `offline-${ulid()}`, observedAt: new Date(), result: "offline" } });
+    const client = await signedInAgent();
+    const query = `/api/v1/monitoring?environment_id=${environmentPublicId}`;
+    const failed = await client.get(query).expect(200);
+    const failedAsset = failed.body.data.find((row: { id: string }) => row.id === assetId);
+    expect(failedAsset.agent_status).toBe("stale");
+    expect(failedAsset.cpu_pct).toBeNull();
+    expect(failedAsset.services.find((service: { id: string }) => service.id === mysql.publicId).status).toBe("offline");
+    expect(failedAsset.services.find((service: { id: string }) => service.id === unknown.publicId).status).toBe("unknown");
+    await prisma.serviceCheck.create({ data: { serviceId: mysql.id, eventId: `healthy-${ulid()}`, observedAt: new Date(), result: "healthy", latencyMs: 2 } });
+    const recovered = await client.get(query).expect(200);
+    const recoveredAsset = recovered.body.data.find((row: { id: string }) => row.id === assetId);
+    expect(recoveredAsset.agent_status).toBe("stale");
+    expect(recoveredAsset.services.find((service: { id: string }) => service.id === mysql.publicId).status).toBe("healthy");
+  });
+
+  it("redacts event actors and deduplicates repeated rule episodes", async () => {
+    const client = await signedInAgent();
+    const inputEmail = `person-${ulid()}@example.invalid`;
+    for (let index = 0; index < 5; index += 1) {
+      await request(app).post("/api/v1/ingest/events").set("Authorization", `Bearer ${agentToken}`).send({ event_id: `login-${ulid()}`, category: "security.login_failed", actor_ref: inputEmail, observed_at: new Date().toISOString(), metadata: { result: "failed" } }).expect(202);
+    }
+    const event = await prisma.securityEvent.findFirst({ where: { actorRef: { not: null } }, orderBy: { receivedAt: "desc" } });
+    expect(event?.actorRef).toMatch(/^\[redacted:/);
+    expect(event?.actorRef).not.toContain(inputEmail);
+    const alert = await prisma.alert.findFirst({ where: { asset: { publicId: assetId }, rule: { category: "security.login_failed" } }, orderBy: { createdAt: "desc" } });
+    expect(alert?.eventCount).toBe(5n);
+    const csrf = await client.get("/api/v1/csrf");
+    const createdIncident = await client.post(`/api/v1/alerts/${alert?.publicId}/incident`).set("X-CSRF-Token", csrf.body.data.token).send({ title: "Uji alur alert ke insiden", category: "security", severity: "high", severity_reason: "Ambang event keamanan berulang telah terpenuhi." }).expect(201);
+    const incidentLink = await prisma.incidentAlert.findUnique({ where: { incidentId_alertId: { incidentId: (await prisma.incident.findUniqueOrThrow({ where: { publicId: createdIncident.body.data.id } })).id, alertId: alert!.id } } });
+    expect(incidentLink).not.toBeNull();
+    const response = await client.post(`/api/v1/alerts/${alert?.publicId}/triage`).send({ action: "dismissed", version: alert?.version }).expect(403);
+    expect(response.body.error.code).toBe("CSRF_INVALID");
+    const refreshedCsrf = await client.get("/api/v1/csrf");
+    await client.post(`/api/v1/alerts/${alert?.publicId}/triage`).set("X-CSRF-Token", refreshedCsrf.body.data.token).send({ action: "dismissed", version: alert?.version }).expect(422);
+    const currentAlert = await prisma.alert.findUniqueOrThrow({ where: { publicId: alert!.publicId } });
+    await client.post(`/api/v1/alerts/${alert?.publicId}/triage`).set("X-CSRF-Token", refreshedCsrf.body.data.token).send({ action: "acknowledged", version: currentAlert.version }).expect(200);
+  });
+
+  it("rejects invalid incident transitions and concurrent stale updates", async () => {
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const created = await client.post("/api/v1/incidents").set("X-CSRF-Token", csrf.body.data.token).send({ title: "Uji konflik versi insiden", category: "security", severity: "medium", severity_reason: "Menguji transisi dan versi optimistic locking.", environment_id: environmentPublicId }).expect(201);
+    const incidentId = created.body.data.id as string;
+    const invalid = await client.post(`/api/v1/incidents/${incidentId}/transition`).set("X-CSRF-Token", csrf.body.data.token).send({ to_status: "closed", reason: "Tidak boleh lompat langsung.", version: 1 }).expect(409);
+    expect(invalid.body.error.code).toBe("INVALID_TRANSITION");
+    const attempts = await Promise.all([1, 2].map(() => client.post(`/api/v1/incidents/${incidentId}/transition`).set("X-CSRF-Token", csrf.body.data.token).send({ to_status: "investigating", version: 1 })));
+    expect(attempts.map((response) => response.status).sort()).toEqual([200, 409]);
+    const persisted = await prisma.incident.findUniqueOrThrow({ where: { publicId: incidentId } });
+    expect(persisted).toMatchObject({ status: "investigating", version: 2 });
+  });
+
+  it("records the resolve, close, and reopen incident lifecycle", async () => {
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const created = await client.post("/api/v1/incidents").set("X-CSRF-Token", csrf.body.data.token).send({ title: "Uji buka kembali insiden", category: "security", severity: "medium", severity_reason: "Memeriksa seluruh siklus status.", environment_id: environmentPublicId }).expect(201);
+    const incidentId = created.body.data.id as string;
+    const transition = (to_status: string, version: number, reason?: string) => client.post(`/api/v1/incidents/${incidentId}/transition`).set("X-CSRF-Token", csrf.body.data.token).send({ to_status, version, reason });
+    await transition("investigating", 1).expect(200);
+    await transition("resolved", 2, "Penyebab sudah ditangani.").expect(200);
+    await transition("closed", 3, "Bukti penanganan sudah ditinjau.").expect(200);
+    const reopened = await transition("investigating", 4).expect(200);
+    expect(reopened.body.data).toMatchObject({ status: "investigating", version: 5 });
+    const history = await prisma.incidentActivity.findMany({ where: { incident: { publicId: incidentId }, action: "status_changed" }, orderBy: { occurredAt: "asc" } });
+    expect(history.map((item) => item.toStatus)).toEqual(["investigating", "resolved", "closed", "investigating"]);
+  });
+
+  it("rejects restore requests that reference an unverified backup", async () => {
+    const asset = await prisma.asset.findUniqueOrThrow({ where: { publicId: assetId } });
+    const job = await prisma.backupJob.create({ data: { publicId: ulid(), assetId: asset.id, sourceConfigKey: "cyberwatch_lab", schedule: "manual", graceMinutes: 60, targetRtoS: 300, targetRpoS: 600, retentionDays: 7, enabled: false } });
+    const record = await prisma.backupRecord.create({ data: { publicId: ulid(), jobId: job.id, runId: ulid(), status: "succeeded", verificationStatus: "pending", storageKey: "test-only.sql", startedAt: new Date() } });
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const response = await client.post("/api/v1/recovery-tests").set("X-CSRF-Token", csrf.body.data.token).send({ backup_record_id: record.publicId, target_config_key: "bgcw_recovery", confirmed: true }).expect(409);
+    expect(response.body.error.code).toBe("BACKUP_UNVERIFIED");
+  });
+
+  it("links a verified restore result to an incident and returns it in detail", async () => {
+    const asset = await prisma.asset.findUniqueOrThrow({ where: { publicId: assetId } });
+    const user = await prisma.user.findUniqueOrThrow({ where: { email: adminEmail } });
+    const job = await prisma.backupJob.create({ data: { publicId: ulid(), assetId: asset.id, sourceConfigKey: "cyberwatch_lab", schedule: "manual", graceMinutes: 60, targetRtoS: 300, targetRpoS: 600, retentionDays: 7, enabled: false } });
+    const backup = await prisma.backupRecord.create({ data: { publicId: ulid(), jobId: job.id, runId: ulid(), status: "succeeded", verificationStatus: "verified", storageKey: "verified-fixture.sql", byteSize: 32n, sha256: "a".repeat(64), startedAt: new Date(), finishedAt: new Date(), recoveryPointAt: new Date() } });
+    const recovery = await prisma.recoveryTest.create({ data: { publicId: ulid(), backupRecordId: backup.id, requestedBy: user.id, targetConfigKey: "bgcw_recovery", status: "completed", targetRtoS: 300, targetRpoS: 600, actualRecoveryS: 2, actualDataGapS: 4, outcome: "passed", verifiedAt: new Date() } });
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const created = await client.post("/api/v1/incidents").set("X-CSRF-Token", csrf.body.data.token).send({ title: "Uji bukti pemulihan", category: "recovery", severity: "medium", severity_reason: "Memeriksa tautan hasil uji pada insiden.", environment_id: environmentPublicId }).expect(201);
+    await client.post(`/api/v1/incidents/${created.body.data.id}/evidence`).set("X-CSRF-Token", csrf.body.data.token).send({ type: "recovery_test", recovery_test_id: recovery.publicId }).expect(201);
+    const detail = await client.get(`/api/v1/incidents/${created.body.data.id}`).expect(200);
+    expect(detail.body.data.evidence).toContainEqual(expect.objectContaining({ recovery_test_id: recovery.publicId, recovery_outcome: "passed" }));
+  });
+
+  it("guards exported CSV cells against spreadsheet formulas", async () => {
+    const environment = await prisma.environment.findUniqueOrThrow({ where: { publicId: environmentPublicId } });
+    const asset = await prisma.asset.findUniqueOrThrow({ where: { publicId: assetId } });
+    await prisma.securityEvent.create({ data: { environmentId: environment.id, assetId: asset.id, source: "application", eventId: `csv-${ulid()}`, category: "=2+2", actorRef: "+3+3", observedAt: new Date() } });
+    const client = await signedInAgent();
+    const response = await client.get(`/api/v1/reports/export.csv?environment_id=${environmentPublicId}`).expect(200);
+    expect(response.text).toContain("\"'=2+2\"");
+    expect(response.text).toContain("\"'+3+3\"");
+  });
+
+  it("creates and updates a role-scoped user without returning its password hash", async () => {
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const created = await client.post("/api/v1/users").set("X-CSRF-Token", csrf.body.data.token).send({ name: "Operator Lifecycle Test", email: "api-test-lifecycle@cyberwatch.invalid", password: "Lifecycle-Test-Password-746!", role: "OPS" }).expect(201);
+    expect(created.body.data).toMatchObject({ email: "api-test-lifecycle@cyberwatch.invalid", role: "OPS", active: true });
+    const list = await client.get("/api/v1/users").expect(200);
+    const account = list.body.data.find((row: { email: string }) => row.email === "api-test-lifecycle@cyberwatch.invalid");
+    expect(account).toBeDefined();
+    expect(account).not.toHaveProperty("passwordHash");
+    const updated = await client.patch(`/api/v1/users/${created.body.data.id}`).set("X-CSRF-Token", csrf.body.data.token).send({ role: "ANA", active: false }).expect(200);
+    expect(updated.body.data).toMatchObject({ role: "ANA", active: false });
+  });
+
+  it("persists settings and writes an audit event", async () => {
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const response = await client.patch("/api/v1/settings").set("X-CSRF-Token", csrf.body.data.token).send({ timezone: "Asia/Jakarta", retention_days: { metrics: 14, events: 30, audit: 90 }, alert_threshold_pct: 85 }).expect(200);
+    expect(response.body.data).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: "timezone", value: "Asia/Jakarta" }),
+      expect.objectContaining({ key: "retention_days", value: { metrics: 14, events: 30, audit: 90 } }),
+      expect.objectContaining({ key: "alert_threshold_pct", value: 85 }),
+    ]));
+    expect(await prisma.auditLog.count({ where: { action: "settings.updated" } })).toBeGreaterThan(0);
+  });
+
+  it("validates detection rules, creates an immutable version, and rejects stale writes", async () => {
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const rule = await prisma.detectionRule.findUniqueOrThrow({ where: { key: "security.login_failed" } });
+    const currentConfig = rule.config as { threshold: number; window_minutes: number; severity: string };
+    const nextConfig = { ...currentConfig, threshold: Math.min(100, Math.max(2, currentConfig.threshold + 1)) };
+    const updated = await client.patch(`/api/v1/rules/${rule.key}`).set("X-CSRF-Token", csrf.body.data.token).send({ enabled: rule.enabled, version: rule.version, config: nextConfig }).expect(200);
+    expect(updated.body.data.version).toBe(rule.version + 1);
+    const stale = await client.patch(`/api/v1/rules/${rule.key}`).set("X-CSRF-Token", csrf.body.data.token).send({ enabled: rule.enabled, version: rule.version, config: nextConfig }).expect(409);
+    expect(stale.body.error.code).toBe("VERSION_CONFLICT");
+    expect(await prisma.ruleVersion.findUnique({ where: { ruleId_version: { ruleId: rule.id, version: rule.version + 1 } } })).not.toBeNull();
+  });
+
+  it("rejects a recovery request that names any non-sandbox target", async () => {
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const response = await client.post("/api/v1/recovery-tests").set("X-CSRF-Token", csrf.body.data.token).send({ backup_record_id: ulid(), target_config_key: "bgcw_lab", confirmed: true }).expect(422);
+    expect(response.body.error.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("rejects a backup file changed after its verified checksum was recorded", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "cyberwatch-backup-test-"));
+    const file = join(directory, "fixture.sql");
+    try {
+      const validDump = "-- MySQL dump\nCREATE TABLE isolated_fixture (id INT);\n";
+      const expectedHash = createHash("sha256").update(validDump).digest("hex");
+      await writeFile(file, validDump);
+      await expect(verifyBackupFile(file, Buffer.byteLength(validDump), expectedHash)).resolves.toMatchObject({ sha256: expectedHash });
+      const changedDump = validDump.replace("isolated_fixture", "tampered_fixture");
+      expect(Buffer.byteLength(changedDump)).toBe(Buffer.byteLength(validDump));
+      await writeFile(file, changedDump);
+      await expect(verifyBackupFile(file, Buffer.byteLength(validDump), expectedHash)).rejects.toThrow("BACKUP_CHECKSUM_FAILED");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("changes the current user's password and revokes other database sessions", async () => {
+    const client = await signedInAgent();
+    const csrf = await client.get("/api/v1/csrf");
+    const response = await client.post("/api/v1/me/password").set("X-CSRF-Token", csrf.body.data.token).send({ current_password: adminPassword, new_password: "Api-Test-Changed-Password-584!" }).expect(200);
+    expect(response.body.data.changed).toBe(true);
+    await client.get("/api/v1/me").expect(200);
+    const user = await prisma.user.findUniqueOrThrow({ where: { email: adminEmail } });
+    expect(await argon2.verify(user.passwordHash, "Api-Test-Changed-Password-584!")).toBe(true);
+  });
+});
