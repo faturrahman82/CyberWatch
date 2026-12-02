@@ -1,6 +1,6 @@
 import type * as React from 'react'
 import { useState, type FormEvent, type ReactNode } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Activity, ArrowDownToLine, ArrowRight, Bell, Copy, Database, Plus, RefreshCw, Server, Shield, ShieldAlert, XCircle } from 'lucide-react'
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
@@ -11,6 +11,10 @@ import { useEnvironment } from '../app/environment'
 import { useRefresh } from '../app/hooks'
 import { PageHeading, Panel, PageState, Status, Kpi, DataTable, PageControls, Field, DetailItem } from '../components/shared'
 import { MonitorInventoryPanel, useMonitorInventory } from '../components/monitor-inventory'
+
+import { WebsiteTrafficPanel } from '../components/website-traffic'
+
+import { ExternalServerMonitor, useExternalServers } from '../components/external-server-monitor'
 
 export function OverviewPage() {
   const { environmentId, environmentName, source } = useEnvironment()
@@ -32,7 +36,8 @@ export function OverviewPage() {
       <Kpi label="Insiden terbuka" value={fmt(snapshot?.open_incidents, 'N/A')} detail="Insiden dari alur triage CyberWatch" icon={Bell} />
     </div>
     {query.isPending || query.error ? <div className="panel"><PageState loading={query.isPending} error={query.error} /></div> : <>
-      <div className="dashboard-grid">
+      <WebsiteTrafficPanel key={environmentId} environmentId={environmentId} />
+    <div className="dashboard-grid">
         <Panel className="chart-panel" title="Riwayat pemakaian agent" subtitle={`Rata-rata per 5 menit dari sampel agent internal · ${pointCount} bucket berisi data`} action={<span className="chart-window">12 jam terakhir</span>}>
           {pointCount ? <div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><LineChart data={chart} margin={{ top: 10, right: 14, left: -16, bottom: 0 }}><CartesianGrid stroke="#272329" strokeDasharray="3 5" vertical={false} /><XAxis dataKey="at" tickFormatter={(value) => new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jakarta' }).format(new Date(value))} tick={{ fill: '#8d8790', fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={24} /><YAxis domain={[0, 100]} tick={{ fill: '#8d8790', fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={(value) => `${value}%`} /><Tooltip contentStyle={{ background: '#1b181c', border: '1px solid #3a343b', borderRadius: 9, color: '#f5f3f5' }} labelFormatter={(value) => dateTime(value)} formatter={(value, name) => [`${Number(value).toFixed(1)}%`, name]} /><Legend verticalAlign="top" align="right" height={34} iconType="circle" wrapperStyle={{ fontSize: 11, color: '#b7b1b9' }} /><Line type="monotone" dataKey="cpu" name="CPU" stroke="#8EBBFF" strokeWidth={2.1} dot={pointCount === 1 ? { r: 3 } : false} connectNulls={false} /><Line type="monotone" dataKey="memory" name="Memori" stroke="#C5A4FA" strokeWidth={2} dot={pointCount === 1 ? { r: 3 } : false} connectNulls={false} /><Line type="monotone" dataKey="disk" name="Disk" stroke="#F2C46F" strokeWidth={2} dot={pointCount === 1 ? { r: 3 } : false} connectNulls={false} /></LineChart></ResponsiveContainer></div> : <div className="chart-empty"><span className="empty-mark"><Activity size={18} /></span><b>{monitors.resourceCount ? 'Belum ada riwayat agent internal' : 'Belum ada sampel metrik'}</b><p>{monitors.resourceCount ? 'Sumber HMPS dan Proxmox tetap tampil di inventaris serta grafik masing-masing.' : 'Data riwayat muncul setelah agent host mengirim pengukuran nyata.'}</p><Link to={monitors.resourceCount ? '/monitoring' : '/assets'}>{monitors.resourceCount ? 'Lihat semua sumber monitor' : 'Lihat pendaftaran agent'} <ArrowRight size={14} /></Link></div>}
         </Panel>
@@ -138,27 +143,84 @@ function formatRate(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value) ? `${formatBytes(value)}/s` : 'N/A'
 }
 
-export function MonitoringPage() {
+export function MonitoringPage({ user }: { user: User }) {
   const { environmentId, source } = useEnvironment()
-  const query = useQuery<PageRecord[]>({ queryKey: ['monitoring', environmentId], queryFn: () => read(`/api/v1/monitoring?environment_id=${environmentId}`), refetchInterval: LIVE_REFRESH_MS, enabled: Boolean(environmentId) })
-  const rows = (query.data ?? []).map((item) => [<b key={`${String(item.id)}-name`}>{fmt(item.name)}</b>, titleCase(item.type), <Status key={`${String(item.id)}-agent`} value={item.agent_status} />, percent(item.cpu_pct), percent(item.ram_pct), percent(item.disk_pct), dateTime(item.metric_at), <div key={`${String(item.id)}-services`} className="service-stack">{(item.services as PageRecord[]).map((service) => <span key={String(service.id)}><small>{fmt(service.name)}</small><Status value={service.status} /></span>)}</div>])
-  return <><PageHeading page="monitoring" /><div className="source-note"><span className="source-dot source-live" />Sinyal agent: {staleLabel()}<span className="note-separator" />Status layanan diambil dari probe yang dikonfigurasi.</div><Panel title="Host terpantau" subtitle="Agent fresh ≤ 90 dtk · terlambat 90–180 dtk · offline &gt; 180 dtk · layanan unknown bila probe stale"><DataTable columns={['Aset', 'Jenis', 'Agent', 'CPU', 'Memori', 'Disk', 'Sampel terakhir', 'Layanan']} rows={rows} loading={query.isPending} error={query.error} empty="Belum ada aset atau sampel pada lingkungan ini." /></Panel><ExternalMonitoringPanel source={source} /></>
+  const [params, setParams] = useSearchParams()
+  const requestedAsset = params.get('asset') ?? ''
+  const query = useQuery<PageRecord[]>({
+    queryKey: ['monitoring', environmentId],
+    queryFn: () => read('/api/v1/monitoring?environment_id=' + encodeURIComponent(environmentId)),
+    refetchInterval: LIVE_REFRESH_MS,
+    enabled: Boolean(environmentId),
+  })
+  const integrations = useExternalServers(source === 'live')
+  const external = new Map((source === 'live' ? integrations.data?.servers ?? [] : []).map((server) => [server.key, server]))
+  const assets = query.data ?? []
+  const assetId = assets.some((item) => item.id === requestedAsset) ? requestedAsset : ''
+  const rows = assets.filter((item) => !assetId || item.id === assetId).map((item) => {
+    const provider = external.get(String(item.external_monitor_key))
+    const providerMetrics = [provider?.cpuPercent, provider?.memoryPercent, provider?.diskPercent]
+    const agentMetrics = [item.cpu_pct, item.ram_pct, item.disk_pct]
+    const hasAgentMetrics = agentMetrics.some((value) => typeof value === 'number')
+    const hasProviderMetrics = providerMetrics.some((value) => typeof value === 'number')
+    const agentFresh = item.agent_status === 'fresh'
+    const providerFresh = Boolean(provider && !['stale', 'offline', 'unknown'].includes(provider.status))
+    const useProvider = hasProviderMetrics && (!hasAgentMetrics || (!agentFresh && providerFresh))
+    const metrics = useProvider ? providerMetrics : agentMetrics
+    const sampledAt = useProvider ? provider?.sampledAt : item.metric_at
+    const metricSource = useProvider ? provider?.source : hasAgentMetrics ? 'Agent CyberWatch' : '—'
+    const services = item.services as PageRecord[]
+    const id = String(item.id)
+    return [
+      <b key={id + '-name'}>{fmt(item.name)}</b>,
+      titleCase(provider?.kind ?? item.type),
+      <Status key={id + '-agent'} value={item.agent_status}
+        label={item.external_monitor_key && !item.agent_seen_at ? 'Belum ada heartbeat' : undefined} />,
+      percent(metrics[0]), percent(metrics[1]), percent(metrics[2]),
+      <div key={id + '-source'} className="service-stack">
+        <small>{metricSource}</small>
+        {useProvider && !providerFresh && <Status value={provider?.status} />}
+      </div>,
+      dateTime(sampledAt),
+      <div key={id + '-services'} className="service-stack">{services.length ? services.map((service) =>
+        <span key={String(service.id)}>
+          <small>{fmt(service.name)}</small><Status value={service.status} />
+          {service.status === 'unknown' && Boolean(service.last_known_status) && <><small>Terakhir</small><Status value={service.last_known_status} /></>}
+        </span>) : <small>Belum ada probe</small>}</div>,
+    ]
+  })
+  return <>
+    <PageHeading page="monitoring">
+      <Field label="Server"><select value={assetId} onChange={(event) => setParams(event.target.value ? { asset: event.target.value } : {})}>
+        <option value="">Semua server</option>
+        {assets.map((item) => <option key={String(item.id)} value={String(item.id)}>{fmt(item.name)}</option>)}
+      </select></Field>
+    </PageHeading>
+    <Panel title="Host terpantau" subtitle="CPU, memori, dan disk mengikuti kolom Sumber metrik. Status agent dan probe ditampilkan terpisah.">
+      <DataTable columns={['Aset', 'Jenis', 'Agent', 'CPU', 'Memori', 'Disk', 'Sumber metrik', 'Sampel terakhir', 'Layanan']}
+        rows={rows} loading={query.isPending} error={query.error} empty="Belum ada aset atau sampel pada lingkungan ini." />
+      {source === 'live' && integrations.isError && <p className="monitor-source-warning">Metrik HMPS dan Proxmox gagal dimuat.</p>}
+    </Panel>
+    <WebsiteTrafficPanel key={environmentId + assetId} environmentId={environmentId} assetId={assetId} />
+    {source === 'live' && <ExternalServerMonitor environmentId={environmentId} assets={assets} assetId={assetId} canRegister={user.role === 'ADM'} />}
+    {!assetId && <ExternalMonitoringPanel source={source} />}
+  </>
 }
-function staleLabel() { return 'heartbeat nyata · segar maksimal 90 detik' }
 
 export function AssetsPage({ user }: { user: User }) {
   const { environmentId } = useEnvironment()
+  const [params] = useSearchParams()
   const [search, setSearch] = useState('')
   const [assetFilters, setAssetFilters] = useState({ type: '', criticality: '' })
   const [page, setPage] = useState(1)
   const pageSize = 25
-  const [selected, setSelected] = useState('')
+  const [selected, setSelected] = useState(() => params.get('asset') ?? '')
   const [showCreate, setShowCreate] = useState(false)
   const [editing, setEditing] = useState(false)
   const [agentToken, setAgentToken] = useState('')
   const [message, setMessage] = useState('')
   const query = useQuery<ApiEnvelope<PageRecord[]>>({ queryKey: ['assets', environmentId, search, assetFilters, page], queryFn: () => { const params = new URLSearchParams({ environment_id: environmentId, page: String(page), page_size: String(pageSize) }); if (search.trim()) params.set('search', search.trim()); if (assetFilters.type) params.set('type', assetFilters.type); if (assetFilters.criticality) params.set('criticality', assetFilters.criticality); return readEnvelope(`/api/v1/assets?${params}`) }, enabled: Boolean(environmentId) })
-  const detail = useQuery<PageRecord>({ queryKey: ['asset', selected], queryFn: () => read(`/api/v1/assets/${selected}`), enabled: Boolean(selected) })
+  const detail = useQuery<PageRecord>({ queryKey: ['asset', selected], queryFn: () => read(`/api/v1/assets/${selected}`), refetchInterval: LIVE_REFRESH_MS, enabled: Boolean(selected) })
   const refresh = useRefresh()
   const rows = (query.data?.data ?? []).map((asset) => [<button key={String(asset.id)} className="table-link" onClick={() => { setSelected(String(asset.id)); setAgentToken('') }}><b>{fmt(asset.name)}</b></button>, titleCase(asset.type), titleCase(asset.criticality), fmt(asset.location, 'Belum diatur'), <Status key={`${String(asset.id)}-agent`} value={asset.agent_status} />, fmt(asset.services, '0'), dateTime(asset.agent_seen_at)])
   const create = async (event: FormEvent<HTMLFormElement>) => {
@@ -175,6 +237,22 @@ export function AssetsPage({ user }: { user: User }) {
   const archiveAsset = async () => {
     if (!window.confirm('Arsipkan aset ini? Agent akan dicabut dan layanan dinonaktifkan; histori tetap tersimpan.')) return
     try { await write(`/api/v1/assets/${selected}/archive`, 'POST', {}); setSelected(''); setMessage('Aset diarsipkan. Histori tetap tersedia di catatan operasional.'); await refresh() } catch (error) { setMessage(getErrorMessage(error)) }
+  }
+  const addService = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const form = event.currentTarget
+    const values = new FormData(form)
+    try {
+      await write('/api/v1/assets/' + selected + '/services', 'POST', {
+        name: values.get('name'),
+        probe_config_key: values.get('probe_config_key'),
+      })
+      form.reset()
+      setMessage('Layanan terdaftar. Tambahkan kode yang sama pada tcp_probes di konfigurasi agent server.')
+      await refresh()
+    } catch (error) {
+      setMessage(getErrorMessage(error))
+    }
   }
   const revokeAgent = async (agentId: string) => {
     if (!window.confirm('Cabut kredensial agent ini? Pengiriman berikutnya akan ditolak.')) return
@@ -196,7 +274,16 @@ export function AssetsPage({ user }: { user: User }) {
         <div className="detail-actions">{user.role === 'ADM' && <button className="button button-secondary" onClick={() => void enroll()}><Plus size={14} /> Enroll agent</button>}</div>
         {agentToken && <div className="credential-box"><b>Kredensial ditampilkan satu kali</b><code>{agentToken}</code><button className="button button-subtle" onClick={() => void navigator.clipboard?.writeText(agentToken)}><Copy size={14} /> Salin token</button><p>Letakkan token ini di konfigurasi privat agent; jangan masukkan ke repo atau tiket.</p></div>}
         <Panel title="Agent terdaftar" subtitle="Kredensial terkait hanya pada aset ini."><DataTable columns={['Nama agent', 'Status kredensial', 'Heartbeat terakhir', 'Tindakan']} rows={(detail.data.agents as PageRecord[]).map((agent) => [fmt(agent.name), <Status key={`${String(agent.id)}-status`} value={agent.revoked ? 'revoked' : 'active'} />, dateTime(agent.last_seen_at), user.role === 'ADM' && !agent.revoked ? <button key={`${String(agent.id)}-revoke`} className="text-action danger-text" onClick={() => void revokeAgent(String(agent.id))}>Cabut kredensial</button> : '—'])} empty="Belum ada agent yang di-enroll." /></Panel>
-        <div className="service-list">{(detail.data?.services as PageRecord[] ?? []).map((service) => <div className="service-row" key={String(service.id)}><span><b>{fmt(service.name)}</b><small>{fmt(service.probeConfigKey)} · {dateTime(service.checkedAt)}</small></span><Status value={service.status} /></div>)}</div>
+        {user.role === 'ADM' && detail.data?.source === 'live' && <details className="form-panel panel">
+          <summary>Tambah layanan TCP</summary>
+          <form className="form-grid" onSubmit={addService}>
+            <Field label="Nama layanan"><input name="name" placeholder="PostgreSQL" minLength={2} maxLength={120} required /></Field>
+            <Field label="Kode probe pada agent"><input name="probe_config_key" placeholder="tcp_postgresql" pattern="tcp_[a-z0-9_]{1,48}" required /></Field>
+            <button className="button button-secondary"><Plus size={14} /> Daftarkan layanan</button>
+          </form>
+        </details>}
+        <div className="service-list">{(detail.data?.services as PageRecord[] ?? []).map((service) => <div className="service-row" key={String(service.id)}><span><b>{fmt(service.name)}</b><small>{fmt(service.probeConfigKey)} · {dateTime(service.checkedAt)}</small></span><div><Status value={service.status} />{service.status === 'unknown' && Boolean(service.lastKnownStatus) && <><small>Terakhir </small><Status value={service.lastKnownStatus} /></>}</div></div>)}</div>
+        <WebsiteTrafficPanel key={selected} environmentId={environmentId} assetId={selected} />
         <Panel title="Riwayat metrik host" subtitle="Sampel aktual; nilai yang tidak diterima tidak diganti nol."><div className="chart-wrap asset-chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={(detail.data.metrics as PageRecord[]).slice().reverse()} margin={{ top: 8, right: 12, left: -18, bottom: 0 }}><CartesianGrid stroke="#272329" strokeDasharray="3 5" vertical={false} /><XAxis dataKey="at" tickFormatter={(value) => new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jakarta' }).format(new Date(value))} tick={{ fill: '#8d8790', fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={24} /><YAxis domain={[0, 100]} tick={{ fill: '#8d8790', fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={(value) => `${value}%`} /><Tooltip labelFormatter={(value) => dateTime(value)} /><Legend /><Line type="monotone" dataKey="cpu" name="CPU" stroke="#8EBBFF" dot={false} connectNulls={false} /><Line type="monotone" dataKey="memory" name="Memori" stroke="#C5A4FA" dot={false} connectNulls={false} /><Line type="monotone" dataKey="disk" name="Disk" stroke="#F2C46F" dot={false} connectNulls={false} /></LineChart></ResponsiveContainer></div>{(detail.data.metrics as PageRecord[]).length === 0 && <p className="inline-hint">Belum ada sampel metrik untuk aset ini.</p>}</Panel>
       </div>}
     </Panel>}

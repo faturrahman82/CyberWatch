@@ -12,6 +12,7 @@ import { Prisma } from "./generated/prisma/client.js";
 import { verifyBackupFile } from "./backup-integrity.js";
 import { backupLocalPath, backupStorageDriver, deleteBackup, downloadBackup, uploadBackup } from "./backup-storage.js";
 import { prisma } from "./db.js";
+import { recoverQuietPasswordSprayAlerts } from "./security-detection.js";
 import { pruneTelemetry, TELEMETRY_RETENTION_MS } from "./telemetry-retention.js";
 
 const workerId = `${process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? "lab"}-${randomUUID().slice(0, 8)}`;
@@ -28,6 +29,7 @@ if (process.env.NODE_ENV === "production" && backupDriver === "blob" && !process
 let nextHealthScan = 0;
 let nextTelemetryPrune = 0;
 let nextBackupRetention = 0;
+let nextPasswordSprayRecovery = 0;
 
 const BACKUP_RETENTION_SCAN_MS = 60 * 60 * 1000;
 
@@ -188,9 +190,8 @@ async function pruneExpiredBackups() {
   }
 }
 
-async function evaluateMonitoringConditions() {
-  const rules = await prisma.detectionRule.findMany({ where: { enabled: true, category: { in: ["agent.missed_heartbeat", "service.mysql_laragon"] } } });
-  const agentRule = rules.find((rule) => rule.category === "agent.missed_heartbeat");
+async function evaluateAgentHeartbeat() {
+  const agentRule = await prisma.detectionRule.findFirst({ where: { enabled: true, category: "agent.missed_heartbeat" } });
   if (agentRule) {
     const agents = await prisma.agent.findMany({ where: { revokedAt: null, asset: { archivedAt: null, environment: { source: "live", active: true } } }, include: { asset: { include: { environment: true } } } });
     const config = agentRule.config && typeof agentRule.config === "object" && !Array.isArray(agentRule.config) ? agentRule.config as Record<string, unknown> : {};
@@ -209,28 +210,6 @@ async function evaluateMonitoringConditions() {
       } else if (!stale && existing?.conditionState === "active") {
         await prisma.alert.update({ where: { id: existing.id }, data: { conditionState: "resolved", triageStatus: "resolved", resolvedAt: new Date(), lastSeenAt: new Date(), version: { increment: 1 } } });
       }
-    }
-  }
-
-  const serviceRule = rules.find((rule) => rule.category === "service.mysql_laragon");
-  if (!serviceRule) return;
-  const ruleConfig = serviceRule.config && typeof serviceRule.config === "object" && !Array.isArray(serviceRule.config) ? serviceRule.config as Record<string, unknown> : {};
-  const threshold = Number(ruleConfig.consecutive_failures ?? 3);
-  const services = await prisma.service.findMany({ where: { active: true, probeConfigKey: "mysql_laragon", asset: { archivedAt: null, environment: { source: "live", active: true } } }, include: { asset: { include: { environment: true } }, checks: { orderBy: { observedAt: "desc" }, take: threshold } } });
-  for (const service of services) {
-    const failed = service.checks.length >= threshold && service.checks.every((check) => check.result === "offline");
-    const episodeKey = `service:${service.publicId}`;
-    const existing = await prisma.alert.findUnique({ where: { ruleId_episodeKey: { ruleId: serviceRule.id, episodeKey } } });
-    if (failed && (!existing || existing.conditionState !== "active")) {
-      const firstSeenAt = service.checks.at(-1)?.observedAt ?? new Date();
-      const lastSeenAt = service.checks[0]?.observedAt ?? new Date();
-      await prisma.alert.upsert({
-        where: { ruleId_episodeKey: { ruleId: serviceRule.id, episodeKey } },
-        create: { publicId: ulid(), environmentId: service.asset.environmentId, assetId: service.assetId, ruleId: serviceRule.id, ruleVersion: serviceRule.version, episodeKey, severity: String(ruleConfig.severity ?? "high"), triageStatus: "new", conditionState: "active", firstSeenAt, lastSeenAt },
-        update: { conditionState: "active", triageStatus: "new", firstSeenAt, lastSeenAt, resolvedAt: null, version: { increment: 1 } },
-      });
-    } else if (!failed && existing?.conditionState === "active") {
-      await prisma.alert.update({ where: { id: existing.id }, data: { conditionState: "resolved", triageStatus: "resolved", resolvedAt: new Date(), version: { increment: 1 } } });
     }
   }
 }
@@ -308,7 +287,12 @@ async function loop() {
     }
     if (Date.now() >= nextHealthScan) {
       nextHealthScan = Date.now() + 15_000;
-      await evaluateMonitoringConditions().catch((error: unknown) => console.error("Evaluasi monitoring gagal.", error instanceof Error ? error.message : "unknown"));
+      await evaluateAgentHeartbeat().catch((error: unknown) => console.error("Evaluasi monitoring gagal.", error instanceof Error ? error.message : "unknown"));
+    }
+    if (Date.now() >= nextPasswordSprayRecovery) {
+      nextPasswordSprayRecovery = Date.now() + 15_000;
+      const recovered = await recoverQuietPasswordSprayAlerts().catch((error: unknown) => { console.error("Evaluasi pemulihan alert login gagal.", error instanceof Error ? error.message : "unknown"); return 0; });
+      if (recovered) console.info(`${recovered} episode password spray pulih setelah jendela tenang.`);
     }
     const job = await claimJob().catch((error: unknown) => { console.error("Klaim job gagal.", error instanceof Error ? error.message : "unknown"); return null; });
     if (!job) { await new Promise((resolvePromise) => setTimeout(resolvePromise, 1500)); continue; }

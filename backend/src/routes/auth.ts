@@ -27,7 +27,7 @@ export function registerAuthRoutes(app: Express, context: ApiRouteContext) {
     const valid = user?.active ? await argon2.verify(user.passwordHash, input.password).catch(() => false) : false;
     if (!user || !valid) {
       await audit(prisma, req, "auth.login_failed", "user", undefined, { reason: "invalid_credentials" });
-      await recordApplicationEvent(req, "security.login_failed", input.email.trim().toLowerCase(), { result: "failed" });
+      await recordApplicationEvent(req, "security.login_failed", input.email.trim().toLowerCase(), { result: "failed" }, req.ip);
       return problem(res, 401, "INVALID_CREDENTIALS", "Email atau kata sandi tidak sesuai.");
     }
     await new Promise<void>((resolve, reject) => req.session.regenerate((error) => error ? reject(error) : resolve()));
@@ -35,7 +35,7 @@ export function registerAuthRoutes(app: Express, context: ApiRouteContext) {
     req.session.csrfToken = randomBytes(32).toString("base64url");
     await new Promise<void>((resolve, reject) => req.session.save((error) => error ? reject(error) : resolve()));
     await audit(prisma, req, "auth.login", "user", user.publicId);
-    await recordApplicationEvent(req, "security.login_succeeded", user.id.toString(), { result: "succeeded" });
+    await recordApplicationEvent(req, "security.login_succeeded", user.id.toString(), { result: "succeeded" }, req.ip);
     data(res, { id: user.publicId, name: user.name, email: user.email, role: user.role.key, csrf_token: req.session.csrfToken });
   });
   app.post("/api/v1/logout", auth, async (req, res) => {

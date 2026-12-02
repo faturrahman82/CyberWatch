@@ -15,10 +15,13 @@ async function main() {
   const ruleRows = [
     { key: "agent.missed_heartbeat", name: "Agent tidak mengirim heartbeat", category: "agent.missed_heartbeat", config: { stale_seconds: 90, severity: "medium" } },
     { key: "service.mysql_laragon", name: "Layanan MySQL tidak tersedia", category: "service.mysql_laragon", config: { consecutive_failures: 3, severity: "high" } },
+    { key: "service.cyberwatch_api", name: "Layanan API CyberWatch tidak tersedia", category: "service.cyberwatch_api", config: { consecutive_failures: 3, severity: "high" } },
     { key: "security.login_failed", name: "Kegagalan autentikasi berulang", category: "security.login_failed", config: { threshold: 5, window_minutes: 10, severity: "high" } },
+    { key: "security.http_traffic_anomaly", name: "Dugaan lonjakan trafik HTTP", category: "security.http_traffic_anomaly", config: { request_threshold: 120, error_rate_percent: 20, burst_multiplier: 2, severity: "high" } },
+    { key: "security.password_spray", name: "Dugaan password spray", category: "security.password_spray", config: { threshold: 5, window_minutes: 5, severity: "high" } },
   ];
   for (const rule of ruleRows) {
-    const saved = await prisma.detectionRule.upsert({ where: { key: rule.key }, create: { ...rule, version: 1, enabled: true }, update: {} });
+    const saved = await prisma.detectionRule.upsert({ where: { key: rule.key }, create: { ...rule, version: 1, enabled: true }, update: { name: rule.name } });
     if (JSON.stringify(saved.config) !== JSON.stringify(rule.config)) {
       const nextVersion = saved.version + 1;
       await prisma.detectionRule.update({ where: { id: saved.id }, data: { config: rule.config, version: nextVersion } });

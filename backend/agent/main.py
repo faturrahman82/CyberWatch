@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import time
@@ -19,6 +20,9 @@ PROBES = {
     "mysql_laragon": ("127.0.0.1", 3306),
     "cyberwatch_api": ("127.0.0.1", 4000),
 }
+APACHE_COMMON = re.compile(rb'^\S+ \S+ \S+ \[([^\]]+)\] "[^"]*" (\d{3})(?: |$)')
+APACHE_WEBSITE = re.compile(rb'^([a-zA-Z0-9][a-zA-Z0-9.-]{0,252}) \[([^\]]+)\] (\d{3})$')
+TRAFFIC_STATE_PATH = Path(__file__).with_name("traffic-state.json")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("cyberwatch-agent")
 
@@ -38,6 +42,12 @@ def load_config() -> dict:
     config["api_url"] = api_url
     config["interval_seconds"] = min(300, max(15, int(config.get("interval_seconds", 30))))
     config["probes"] = [key for key in config.get("probes", []) if key in PROBES]
+    custom = config.get("tcp_probes", {})
+    if not isinstance(custom, dict) or len(custom) > 20:
+        raise ValueError("tcp_probes harus berupa maksimal 20 port lokal")
+    for key, port in custom.items():
+        if not re.fullmatch(r"tcp_[a-z0-9_]{1,48}", key) or type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("Nama atau port tcp_probes tidak valid")
     return config
 
 
@@ -87,8 +97,8 @@ def metrics_sample() -> dict:
     }
 
 
-def check_service(key: str) -> dict:
-    host, port = PROBES[key]
+def check_service(key: str, target: tuple[str, int] | None = None) -> dict:
+    host, port = target if target is not None else PROBES[key]
     started = time.perf_counter()
     try:
         with socket.create_connection((host, port), timeout=2):
@@ -116,6 +126,131 @@ def check_service(key: str) -> dict:
     }
 
 
+def _minute_start(timestamp: datetime) -> int:
+    return int(timestamp.timestamp()) // 60 * 60
+
+
+def _save_traffic_state(state: dict) -> None:
+    temporary = TRAFFIC_STATE_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+    os.replace(temporary, TRAFFIC_STATE_PATH)
+
+
+def _read_apache_lines(log_path: Path, state: dict) -> bool:
+    try:
+        info = log_path.stat()
+    except OSError as error:
+        log.warning("Apache access log belum bisa dibaca (%s).", type(error).__name__)
+        return False
+
+    identity = f"{info.st_dev}:{info.st_ino}"
+    if state.get("identity") is None:
+        # Skip old history on first setup; count only traffic observed from now on.
+        state.update(identity=identity, offset=info.st_size, next_window_start=_minute_start(datetime.now(timezone.utc)), windows={})
+        _save_traffic_state(state)
+        log.info("Sumber Apache tersambung; log historis dilewati.")
+        return True
+    if state.get("identity") != identity or int(state.get("offset", 0)) > info.st_size:
+        state["identity"] = identity
+        state["offset"] = 0
+        log.info("Rotasi Apache access log terdeteksi.")
+
+    with log_path.open("rb") as source:
+        source.seek(int(state.get("offset", 0)))
+        chunk = source.read(1024 * 1024)
+        line_end = chunk.rfind(b"\n") + 1
+        if line_end == 0:
+            return True
+        for line in chunk[:line_end].splitlines():
+            site_match = APACHE_WEBSITE.fullmatch(line)
+            match = site_match or APACHE_COMMON.match(line)
+            if not match:
+                continue
+            try:
+                website = site_match.group(1).decode("ascii").lower().rstrip(".") if site_match else ""
+                timestamp_value, status_value = match.groups()[-2:]
+                timestamp = datetime.strptime(timestamp_value.decode("ascii"), "%d/%b/%Y:%H:%M:%S %z").astimezone(timezone.utc)
+                status = int(status_value)
+            except (UnicodeDecodeError, ValueError):
+                continue
+            minute = _minute_start(timestamp)
+            if minute < int(state.get("next_window_start", 0)):
+                continue
+            key = str(minute)
+            counts = state.setdefault("windows", {}).setdefault(key, {"requests": 0, "errors_5xx": 0})
+            if website:
+                counts = counts.setdefault("websites", {}).setdefault(website, {"requests": 0, "errors_5xx": 0})
+                state.setdefault("websites", {})[website] = minute
+            counts["requests"] += 1
+            if 500 <= status <= 599:
+                counts["errors_5xx"] += 1
+        state["offset"] = int(state.get("offset", 0)) + line_end
+        _save_traffic_state(state)
+    return True
+
+
+def send_traffic_windows(config: dict) -> None:
+    configured_path = config.get("traffic_log_path")
+    if not configured_path:
+        return
+    log_path = Path(configured_path)
+    fallback = config.get("traffic_log_fallback_path")
+    if fallback and not log_path.is_file():
+        log_path = Path(fallback)
+    try:
+        state = json.loads(TRAFFIC_STATE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        state = {"identity": None, "offset": 0, "next_window_start": 0, "windows": {}}
+    except (OSError, json.JSONDecodeError):
+        log.warning("Checkpoint trafik tidak bisa dibaca; inisialisasi ulang dari akhir log.")
+        state = {"identity": None, "offset": 0, "next_window_start": 0, "windows": {}}
+
+    if state.get("log_path") not in (None, str(log_path)):
+        state = {"identity": None, "offset": 0, "next_window_start": 0, "windows": {}}
+    if state.get("log_path") is None and state.get("identity"):
+        info = log_path.stat() if log_path.is_file() else None
+        if info and state["identity"] != f"{info.st_dev}:{info.st_ino}":
+            state = {"identity": None, "offset": 0, "next_window_start": 0, "windows": {}}
+    state["log_path"] = str(log_path)
+    try:
+        if not _read_apache_lines(log_path, state):
+            return
+    except OSError as error:
+        log.warning("Trafik Apache belum dapat diproses (%s).", type(error).__name__)
+        return
+    current_minute = _minute_start(datetime.now(timezone.utc))
+    websites = state.setdefault("websites", {})
+    for website in list(websites):
+        if current_minute - websites[website] > 86_400:
+            del websites[website]
+    while int(state.get("next_window_start", current_minute)) + 60 <= current_minute:
+        start = int(state["next_window_start"])
+        if time.time() - start > 180:
+            earliest = current_minute - 120
+            state["windows"] = {key: value for key, value in state["windows"].items() if int(key) >= earliest}
+            state["next_window_start"] = earliest
+            _save_traffic_state(state)
+            continue
+        empty = {"requests": 0, "errors_5xx": 0}
+        counts = state["windows"].get(str(start), empty)
+        site_counts = counts.get("websites", {})
+        targets = {site: site_counts.get(site, empty) for site in websites}
+        if not targets or counts["requests"]:
+            targets[""] = counts
+        window_start = datetime.fromtimestamp(start, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        sent = []
+        for website, stats in targets.items():
+            payload = {"window_start": window_start, "request_count": stats["requests"], "error_5xx_count": stats["errors_5xx"]}
+            if website:
+                payload["website"] = website
+            sent.append(send(config, "traffic-windows", payload))
+        if not all(sent):
+            break
+        state["windows"].pop(str(start), None)
+        state["next_window_start"] = start + 60
+        _save_traffic_state(state)
+
+
 def run() -> None:
     config = load_config()
     log.info("Agent aktif; interval %s detik, probe %s.", config["interval_seconds"], len(config["probes"]))
@@ -125,6 +260,9 @@ def run() -> None:
         send(config, "metrics", metrics_sample())
         for key in config["probes"]:
             send(config, "service-checks", check_service(key))
+        for key, port in config.get("tcp_probes", {}).items():
+            send(config, "service-checks", check_service(key, ("127.0.0.1", port)))
+        send_traffic_windows(config)
         time.sleep(config["interval_seconds"])
 
 

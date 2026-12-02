@@ -179,6 +179,7 @@ function normalizePve(responses: Record<string, unknown>) {
       cpuPercent: finite(resource.cpu) === null ? null : Math.round(Number(resource.cpu) * 1000) / 10,
       memoryBytes: finite(resource.mem), memoryTotalBytes: finite(resource.maxmem),
       diskBytes: finite(resource.disk), diskTotalBytes: finite(resource.maxdisk), uptimeSeconds: finite(resource.uptime),
+      receiveBytesTotal: finite(resource.netin), transmitBytesTotal: finite(resource.netout),
     }];
   }) : [];
   const fractionPercent = (value: unknown) => {
@@ -303,6 +304,51 @@ export function getExternalMonitoringSnapshot(): MonitoringSnapshot {
     hmps: { ...snapshot.hmps, state: freshness(snapshot.hmps.state, snapshot.hmps.lastSuccessAt), history: [...snapshot.hmps.history] },
     proxmox: { ...snapshot.proxmox, state: freshness(snapshot.proxmox.state, snapshot.proxmox.lastSuccessAt), endpoints: { ...snapshot.proxmox.endpoints }, history: [...snapshot.proxmox.history] },
   };
+}
+
+export function getExternalMonitoredServers() {
+  const { hmps, proxmox } = getExternalMonitoringSnapshot();
+  const rows = [];
+  if (hmps.metrics) {
+    const network = record(hmps.metrics.network);
+    rows.push({
+      key: "hmps:host", name: "Host Linux HMPS", kind: "host", source: "HMPS", status: hmps.state,
+      sampledAt: hmps.lastSuccessAt,
+      cpuPercent: finite(record(hmps.metrics.cpu)?.usagePercent),
+      memoryPercent: finite(record(hmps.metrics.memory)?.usedPercent),
+      diskPercent: finite(record(hmps.metrics.disk)?.usedPercent),
+      receiveBytesPerSecond: finite(network?.receiveBytesPerSecond), transmitBytesPerSecond: finite(network?.transmitBytesPerSecond),
+      receiveBytesTotal: null, transmitBytesTotal: null,
+    });
+  }
+  const resources = proxmox.data?.resources;
+  for (const raw of Array.isArray(resources) ? resources : []) {
+    const resource = record(raw);
+    const id = resource?.id;
+    const kind = resource?.type;
+    if (typeof id !== "string" || !/^(node\/[a-zA-Z0-9._-]+|(?:lxc|qemu)\/\d+)$/.test(id)) continue;
+    if (kind !== "node" && kind !== "lxc" && kind !== "qemu") continue;
+    const memoryPercent = usagePercent(resource?.memoryBytes, resource?.memoryTotalBytes);
+    rows.push({
+      key: "proxmox:" + id,
+      name: "Proxmox · " + (safeText(resource?.name, 90) ?? id) + " (" + id + ")",
+      kind, source: "Proxmox",
+      status: proxmox.state === "stale" || proxmox.state === "offline" ? proxmox.state : safeText(resource?.status, 32) ?? "unknown",
+      sampledAt: proxmox.lastSuccessAt,
+      cpuPercent: finite(resource?.cpuPercent),
+      memoryPercent,
+      diskPercent: usagePercent(resource?.diskBytes, resource?.diskTotalBytes),
+      receiveBytesPerSecond: null, transmitBytesPerSecond: null,
+      receiveBytesTotal: finite(resource?.receiveBytesTotal), transmitBytesTotal: finite(resource?.transmitBytesTotal),
+    });
+  }
+  return rows;
+}
+
+function usagePercent(used: unknown, capacity: unknown) {
+  const bytesUsed = finite(used);
+  const bytesTotal = finite(capacity);
+  return bytesUsed !== null && bytesTotal !== null && bytesTotal > 0 ? bytesUsed / bytesTotal * 100 : null;
 }
 
 export async function refreshExternalMonitoring() {

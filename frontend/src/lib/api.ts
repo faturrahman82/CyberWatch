@@ -7,10 +7,11 @@ export class ApiError extends Error {
 }
 
 let csrfToken = ''
-const apiBase = import.meta.env.VITE_API_BASE_URL ?? (import.meta.env.PROD ? '' : 'http://127.0.0.1:4000')
+const apiBase = import.meta.env.VITE_API_BASE_URL ?? ''
 
 async function refreshCsrf() {
   const response = await fetch(`${apiBase}/api/v1/csrf`, { credentials: 'include' })
+  if (response.status === 429) throw new ApiError(429, 'RATE_LIMITED', 'Terlalu banyak permintaan. Tunggu sebentar sebelum mencoba lagi.')
   if (!response.ok) throw new ApiError(response.status, 'API_UNAVAILABLE', 'Layanan API belum dapat dijangkau.')
   const result = await response.json() as ApiEnvelope<{ token: string }>
   csrfToken = result.data.token
@@ -35,6 +36,7 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
     response = await run()
   }
   if (response.status === 204) return undefined as T
+  if (response.status === 429) throw new ApiError(429, 'RATE_LIMITED', 'Terlalu banyak permintaan. Tunggu sebentar sebelum mencoba lagi.')
   const body = await response.json().catch(() => null) as { data?: T; error?: { code?: string; message?: string; field_errors?: Record<string, string> }; csrf_token?: string } | null
   if (!response.ok) throw new ApiError(response.status, body?.error?.code ?? 'REQUEST_FAILED', body?.error?.message ?? 'Permintaan tidak berhasil.')
   if (body && typeof body === 'object' && 'data' in body) {

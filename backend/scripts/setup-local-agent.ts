@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { hostname } from "node:os";
 import { randomBytes, createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { ulid } from "ulid";
@@ -9,6 +9,27 @@ import { prisma } from "../src/db.js";
 
 const machineName = (process.env.CYBERWATCH_HOSTNAME ?? hostname()).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 100);
 const endpoint = process.env.CYBERWATCH_AGENT_API ?? "http://127.0.0.1:4000";
+
+async function apacheAccessLogPath() {
+  const configured = process.env.CYBERWATCH_APACHE_ACCESS_LOG?.trim();
+  if (configured) return configured;
+  if (process.platform !== "win32") return undefined;
+  const root = "C:/laragon/bin/apache";
+  try {
+    const entries = await readdir(root, { withFileTypes: true });
+    const apacheDirs = entries.filter((entry) => entry.isDirectory() && entry.name.startsWith("httpd-"));
+    for (const filename of ["cyberwatch-websites.log", "access.log"]) {
+      const logs = await Promise.all(apacheDirs.map(async (entry) => {
+        const path = resolve(root, entry.name, "logs", filename);
+        try { const details = await stat(path); return details.isFile() ? { path, modifiedAt: details.mtimeMs } : null; } catch { return null; }
+      }));
+      const latest = logs.filter((entry): entry is { path: string; modifiedAt: number } => entry !== null).sort((left, right) => right.modifiedAt - left.modifiedAt)[0];
+      if (latest) return latest.path;
+    }
+    return undefined;
+  } catch { return undefined; }
+}
+
 try {
   const environment = await prisma.environment.findUnique({ where: { name: "Lab Lokal" } });
   if (!environment) throw new Error("Jalankan npm run db:seed terlebih dahulu.");
@@ -26,8 +47,10 @@ try {
   const configDir = fileURLToPath(new URL("../agent/", import.meta.url));
   await mkdir(configDir, { recursive: true });
   const configPath = resolve(configDir, "config.json");
-  await writeFile(configPath, `${JSON.stringify({ api_url: endpoint, token, interval_seconds: 30, probes: ["mysql_laragon", "cyberwatch_api"] }, null, 2)}\n`, { mode: 0o600 });
+  const trafficLogPath = await apacheAccessLogPath();
+  await writeFile(configPath, `${JSON.stringify({ api_url: endpoint, token, interval_seconds: 30, probes: ["mysql_laragon", "cyberwatch_api"], ...(trafficLogPath ? { traffic_log_path: trafficLogPath } : {}) }, null, 2)}\n`, { mode: 0o600 });
   console.info(`Agent aktif dibuat untuk host ${machineName}; ID agent ${agent.publicId}.`);
+  console.info(trafficLogPath ? `Log trafik Apache terhubung: ${trafficLogPath}` : "Log trafik Apache belum ditemukan; atur CYBERWATCH_APACHE_ACCESS_LOG sebelum setup agent.");
   console.info(`Konfigurasi rahasia disimpan di ${configPath}; jangan dibagikan atau commit.`);
 } catch (error) {
   console.error("Setup agent lab gagal:", error instanceof Error ? error.message : "unknown error");

@@ -52,7 +52,7 @@ function AppRouter() {
       <Route path="/" element={<Navigate to="/overview" replace />} />
       <Route path="/overview" element={<OverviewPage />} />
       <Route path="/profile" element={<ProfilePage user={session.data} />} />
-      <Route path="/monitoring" element={<MonitoringPage />} />
+      <Route path="/monitoring" element={<MonitoringPage user={session.data} />} />
       <Route path="/assets" element={<AssetsPage user={session.data} />} />
       <Route path="/security" element={<SecurityPage />} />
       <Route path="/alerts" element={<AlertsPage user={session.data} />} />

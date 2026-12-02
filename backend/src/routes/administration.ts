@@ -1,3 +1,5 @@
+import { serviceRuleConfig } from "../service-monitoring.js";
+import { trafficRuleConfig } from "../traffic-detection.js";
 import argon2 from 'argon2'
 import { ulid } from 'ulid'
 import { z } from 'zod'
@@ -56,8 +58,11 @@ export function registerAdministrationRoutes(app: Express, context: ApiRouteCont
     const rule = await prisma.detectionRule.findUnique({ where: { key: pathParam(req, "id") } }); if (!rule) return problem(res, 404, "NOT_FOUND", "Aturan tidak ditemukan.");
     const configSchemas: Record<string, z.ZodType> = {
       "agent.missed_heartbeat": z.object({ stale_seconds: z.number().int().min(30).max(600), severity: z.enum(["low", "medium", "high", "critical"]) }).strict(),
-      "service.mysql_laragon": z.object({ consecutive_failures: z.number().int().min(1).max(10), severity: z.enum(["low", "medium", "high", "critical"]) }).strict(),
+      "service.mysql_laragon": serviceRuleConfig,
+      "service.cyberwatch_api": serviceRuleConfig,
       "security.login_failed": z.object({ threshold: z.number().int().min(2).max(100), window_minutes: z.number().int().min(1).max(60), severity: z.enum(["low", "medium", "high", "critical"]) }).strict(),
+      "security.http_traffic_anomaly": trafficRuleConfig,
+      "security.password_spray": z.object({ threshold: z.number().int().min(3).max(100), window_minutes: z.number().int().min(1).max(15), severity: z.enum(["low", "medium", "high", "critical"]) }).strict(),
     };
     const config = configSchemas[rule.key]?.safeParse(input.config);
     if (!config?.success) return problem(res, 422, "INVALID_RULE_CONFIG", "Konfigurasi tidak sesuai skema aturan ini.");

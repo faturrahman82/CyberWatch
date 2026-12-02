@@ -9,7 +9,7 @@ export interface ApiRouteContext {
   problem: (res: Response, status: number, code: string, message: string, fields?: Record<string, string>) => Response;
   validate: <T>(schema: ZodType<T>, body: unknown, res: Response) => T | null;
   audit: (tx: Pick<typeof prisma, 'auditLog'>, req: Request, action: string, targetType?: string, targetId?: string, metadata?: Record<string, unknown>) => Promise<unknown>;
-  recordApplicationEvent: (req: Request, category: string, actor: string, metadata: Record<string, string>) => Promise<void>;
+  recordApplicationEvent: (req: Request, category: string, actor: string, metadata: Record<string, string>, sourceIdentifier?: string) => Promise<void>;
   scope: (req: Request) => Promise<Awaited<ReturnType<typeof prisma.environment.findFirst>>>;
   freshness: (at?: Date | null) => string;
   staleSeconds: number;

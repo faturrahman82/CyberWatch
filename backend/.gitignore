@@ -2,8 +2,12 @@ node_modules/
 dist/
 .env
 agent/config.json
+agent/traffic-state.json
+agent/traffic-state.tmp
 .local-admin.txt
 storage/
 coverage/
 src/generated/
 *.log
+__pycache__/
+*.py[cod]

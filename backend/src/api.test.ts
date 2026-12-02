@@ -10,6 +10,8 @@ import { app } from "./server.js";
 import { prisma } from "./db.js";
 import { verifyBackupFile } from "./backup-integrity.js";
 import { pruneTelemetry } from "./telemetry-retention.js";
+import { trafficWindowQualifies } from "./traffic-detection.js";
+import { recoverQuietPasswordSprayAlerts } from "./security-detection.js";
 
 const adminEmail = "api-test-admin@cyberwatch.invalid";
 const adminPassword = "Api-Test-Only-Password-482!";
@@ -49,6 +51,7 @@ async function removeTestFixtures() {
     await prisma.serverMetric.deleteMany({ where: { assetId: { in: assetIds } } });
     await prisma.agentHeartbeat.deleteMany({ where: { agent: { assetId: { in: assetIds } } } });
     await prisma.serviceCheck.deleteMany({ where: { service: { assetId: { in: assetIds } } } });
+    await prisma.trafficWindow.deleteMany({ where: { assetId: { in: assetIds } } });
     await prisma.service.deleteMany({ where: { assetId: { in: assetIds } } });
     await prisma.agent.deleteMany({ where: { assetId: { in: assetIds } } });
     await prisma.asset.deleteMany({ where: { id: { in: assetIds } } });
@@ -78,6 +81,13 @@ beforeAll(async () => {
   environmentDatabaseId = environment.id;
   const rule = await prisma.detectionRule.upsert({ where: { key: "security.login_failed" }, create: { key: "security.login_failed", name: "API test failed logins", category: "security.login_failed", enabled: true, version: 1, config: { threshold: 5, window_minutes: 10, severity: "high" } }, update: {} });
   await prisma.ruleVersion.upsert({ where: { ruleId_version: { ruleId: rule.id, version: rule.version } }, create: { ruleId: rule.id, version: rule.version, config: { threshold: 5, window_minutes: 10, severity: "high" } }, update: {} });
+  for (const detection of [
+    { key: "security.http_traffic_anomaly", name: "Dugaan lonjakan trafik HTTP", category: "security.http_traffic_anomaly", config: { request_threshold: 120, error_rate_percent: 20, burst_multiplier: 2, severity: "high" } },
+    { key: "security.password_spray", name: "Dugaan password spray", category: "security.password_spray", config: { threshold: 5, window_minutes: 5, severity: "high" } },
+  ]) {
+    const saved = await prisma.detectionRule.upsert({ where: { key: detection.key }, create: { ...detection, enabled: true, version: 1 }, update: {} });
+    await prisma.ruleVersion.upsert({ where: { ruleId_version: { ruleId: saved.id, version: saved.version } }, create: { ruleId: saved.id, version: saved.version, config: detection.config }, update: {} });
+  }
   const admin = await prisma.user.create({ data: { publicId: ulid(), name: "API Test Admin", email: adminEmail, passwordHash: await argon2.hash(adminPassword), roleId: adminRole.id } });
   adminPublicId = admin.publicId;
   cleanupActorRefs.push(`[redacted:${createHash("sha256").update(admin.id.toString()).digest("hex").slice(0, 12)}]`);
@@ -104,6 +114,13 @@ afterAll(async () => {
 });
 
 describe("CyberWatch API boundary", () => {
+  it("recognizes sustained HTTP error pressure and extreme request bursts as traffic anomalies", () => {
+    const config = { request_threshold: 120, error_rate_percent: 20, burst_multiplier: 2 };
+    expect(trafficWindowQualifies(120, 24, config)).toBe(true);
+    expect(trafficWindowQualifies(240, 0, config)).toBe(true);
+    expect(trafficWindowQualifies(120, 0, config)).toBe(false);
+  });
+
   it("prunes only raw telemetry older than two hours and preserves security events", async () => {
     const now = new Date();
     const stale = new Date(now.getTime() - 3 * 60 * 60 * 1000);
@@ -147,6 +164,47 @@ describe("CyberWatch API boundary", () => {
     const response = await request(app).get("/health").expect(200);
     expect(response.body).toMatchObject({ status: "ok", database: "connected" });
     expect(JSON.stringify(response.body)).not.toContain("password");
+  });
+
+  it("ingests Apache minute aggregates and exposes alert evidence to the dashboard API", async () => {
+    const windowStart = new Date(Math.floor(Date.now() / 60_000) * 60_000 - 60_000);
+    const payload = { window_start: windowStart.toISOString(), request_count: 120, error_5xx_count: 30 };
+    await request(app).post("/api/v1/ingest/traffic-windows").set("Authorization", `Bearer ${agentToken}`).send(payload).expect(202);
+    await request(app).post("/api/v1/ingest/traffic-windows").set("Authorization", `Bearer ${agentToken}`).send(payload).expect(200);
+    const client = await signedInAgent();
+    const [alerts, sources] = await Promise.all([
+      client.get(`/api/v1/alerts?environment_id=${environmentPublicId}`).expect(200),
+      client.get(`/api/v1/security/sources?environment_id=${environmentPublicId}`).expect(200),
+    ]);
+    const alert = alerts.body.data.find((row: { category: string }) => row.category === "security.http_traffic_anomaly");
+    expect(alert).toMatchObject({ condition: "active", severity: "high", evidence: { source: "apache_access_log", request_count: 120, error_5xx_count: 30, error_rate_percent: 25 } });
+    expect(sources.body.data.sources.find((row: { key: string }) => row.key === "apache_access_log")).toMatchObject({ status: "online", requests_last_hour: 120, errors_5xx_last_hour: 30 });
+  });
+
+  it("detects a password spray across distinct accounts from one source", async () => {
+    const client = request.agent(app);
+    const csrf = await client.get("/api/v1/csrf");
+    for (let index = 0; index < 5; index += 1) {
+      await client.post("/api/v1/login").set("X-CSRF-Token", csrf.body.data.token).send({ email: `spray-${index}-${ulid()}@example.invalid`, password: "wrong-password" }).expect(401);
+    }
+    const alert = await prisma.alert.findFirst({ where: { environmentId: environmentDatabaseId, rule: { key: "security.password_spray" }, conditionState: "active" }, orderBy: { createdAt: "desc" } });
+    expect(alert?.evidence).toMatchObject({ source: "cyberwatch_login", failed_attempts: 5, distinct_accounts: 5, distinct_account_threshold: 5 });
+    expect(alert?.episodeKey).toContain("security.password_spray:application:");
+    const loggedEvent = await prisma.securityEvent.findFirst({ where: { environmentId: environmentDatabaseId, category: "security.login_failed" }, orderBy: { observedAt: "desc" } });
+    expect(loggedEvent?.sourceRef).toMatch(/^\[redacted:/);
+    expect(loggedEvent?.sourceRef).not.toContain("127.0.0.1");
+    const operator = await signedInAgent();
+    const response = await operator.get(`/api/v1/alerts?environment_id=${environmentPublicId}&search=password`).expect(200);
+    expect(response.body.data.some((row: { category: string; evidence?: Record<string, unknown> }) => row.category === "security.password_spray" && row.evidence?.distinct_accounts === 5)).toBe(true);
+  });
+
+  it("recovers password spray after its quiet window without changing triage", async () => {
+    const alert = await prisma.alert.findFirst({ where: { environmentId: environmentDatabaseId, rule: { key: "security.password_spray" }, conditionState: "active" }, orderBy: { createdAt: "desc" } });
+    expect(alert).not.toBeNull();
+    expect(await recoverQuietPasswordSprayAlerts(new Date(Date.now() + 6 * 60_000))).toBeGreaterThan(0);
+    const recovered = await prisma.alert.findUniqueOrThrow({ where: { id: alert!.id } });
+    expect(recovered.conditionState).toBe("recovered");
+    expect(recovered.triageStatus).toBe("new");
   });
 
   it("requires a valid session for private resources", async () => {
@@ -253,13 +311,65 @@ describe("CyberWatch API boundary", () => {
     const failedAsset = failed.body.data.find((row: { id: string }) => row.id === assetId);
     expect(failedAsset.agent_status).toBe("stale");
     expect(failedAsset.cpu_pct).toBeNull();
-    expect(failedAsset.services.find((service: { id: string }) => service.id === mysql.publicId).status).toBe("offline");
+    expect(failedAsset.services.find((service: { id: string }) => service.id === mysql.publicId).status).toBe("degraded");
     expect(failedAsset.services.find((service: { id: string }) => service.id === unknown.publicId).status).toBe("unknown");
     await prisma.serviceCheck.create({ data: { serviceId: mysql.id, eventId: `healthy-${ulid()}`, observedAt: new Date(), result: "healthy", latencyMs: 2 } });
     const recovered = await client.get(query).expect(200);
     const recoveredAsset = recovered.body.data.find((row: { id: string }) => row.id === assetId);
     expect(recoveredAsset.agent_status).toBe("stale");
     expect(recoveredAsset.services.find((service: { id: string }) => service.id === mysql.publicId).status).toBe("healthy");
+  });
+
+  it("opens one service alert on three failed probes and recovers on two successful probes without changing triage", async () => {
+    const service = await prisma.service.create({ data: {
+      publicId: ulid(), assetId: assetDatabaseId, name: "API probe lifecycle", probeConfigKey: "cyberwatch_api",
+    } });
+    const client = await signedInAgent();
+    const origin = Date.now() - 155_000;
+    const payload = (step: number, result: "online" | "offline") => ({
+      event_id: ulid(), probe_config_key: service.probeConfigKey, result,
+      observed_at: new Date(origin + step * 15_000).toISOString(),
+      latency_ms: result === "online" ? 2 : null, reason_code: result === "offline" ? "timeout" : null,
+    });
+    const ingest = (body: ReturnType<typeof payload>) => request(app).post("/api/v1/ingest/service-checks").set("Authorization", `Bearer ${agentToken}`).send(body);
+    const alerts = async () => {
+      const response = await client.get(`/api/v1/alerts?environment_id=${environmentPublicId}`).expect(200);
+      return response.body.data.filter((alert: { category: string }) => alert.category === "service.cyberwatch_api");
+    };
+    const status = async () => {
+      const response = await client.get(`/api/v1/assets/${assetId}`).expect(200);
+      return response.body.data.services.find((row: { id: string }) => row.id === service.publicId).status;
+    };
+
+    await ingest(payload(-10, "offline")).expect(202);
+    expect(await status()).toBe("unknown");
+    await ingest(payload(0, "offline")).expect(202);
+    const second = payload(1, "offline");
+    const duplicates = await Promise.all([ingest(second), ingest(second)]);
+    expect(duplicates.map((response) => response.status).sort()).toEqual([200, 202]);
+    expect(await status()).toBe("degraded");
+    expect(await alerts()).toHaveLength(0);
+
+    await ingest(payload(2, "offline")).expect(202);
+    const [alert] = await alerts();
+    expect(alert).toMatchObject({ condition: "active", status: "new", event_count: "3" });
+    const csrf = await client.get("/api/v1/csrf").expect(200);
+    await client.post(`/api/v1/alerts/${alert.id}/triage`).set("X-CSRF-Token", csrf.body.data.token)
+      .send({ action: "acknowledged", version: alert.version }).expect(200);
+    await ingest(payload(3, "offline")).expect(202);
+    await ingest(payload(4, "online")).expect(202);
+    await ingest(payload(1, "online")).expect(202);
+    expect(await status()).toBe("unavailable");
+    expect(await alerts()).toMatchObject([{ id: alert.id, condition: "active", status: "acknowledged", event_count: "4" }]);
+
+    await ingest(payload(5, "online")).expect(202);
+    expect(await status()).toBe("healthy");
+    expect(await alerts()).toMatchObject([{ id: alert.id, condition: "recovered", status: "acknowledged" }]);
+    for (const step of [6, 7, 8]) await ingest(payload(step, "offline")).expect(202);
+    expect(await alerts()).toMatchObject([
+      { condition: "active", status: "new", event_count: "3" },
+      { id: alert.id, condition: "recovered", status: "acknowledged" },
+    ]);
   });
 
   it("redacts event actors and deduplicates repeated rule episodes", async () => {

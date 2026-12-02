@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import type { PageRecord } from '../app/model'
 import { dateTime, fmt, LIVE_REFRESH_MS, percent, read, titleCase } from '../app/model'
 import { DataTable, Panel, PageState, Status } from './shared'
+import { useWebsiteTraffic } from './website-traffic'
 
 type InventoryRow = {
   id: string
@@ -16,6 +17,8 @@ type InventoryRow = {
   memory: string
   disk: string
   sampledAt: unknown
+  href?: string
+  traffic?: string
 }
 
 function asRecord(value: unknown): PageRecord | undefined {
@@ -95,6 +98,7 @@ function getInventoryRows(assets: PageRecord[], snapshot: PageRecord | undefined
 }
 
 export function useMonitorInventory(environmentId: string, source: string) {
+  const websites = useWebsiteTraffic(environmentId)
   const assets = useQuery<PageRecord[]>({
     queryKey: ['monitoring', environmentId],
     queryFn: () => read(`/api/v1/monitoring?environment_id=${environmentId}`),
@@ -108,7 +112,26 @@ export function useMonitorInventory(environmentId: string, source: string) {
     refetchInterval: LIVE_REFRESH_MS,
   })
   const rows = getInventoryRows(assets.data ?? [], source === 'live' ? external.data : undefined)
-  const resourceRows = rows.filter((row) => row.source !== 'Probe layanan')
+  for (const website of websites.data ?? []) {
+    if (!website.website) continue
+    rows.push({
+      id: 'website:' + website.asset_id + ':' + website.website,
+      name: website.website, source: 'Log Apache', type: 'Website · ' + website.server,
+      status: website.status, sampledAt: website.received_at, cpu: 'N/A', memory: 'N/A', disk: 'N/A',
+      href: '/monitoring?asset=' + encodeURIComponent(website.asset_id),
+      traffic: fmt(website.requests) + ' request · ' + fmt(website.errors) + ' error 5xx / jam',
+    })
+  }
+  const externalRows = new Map(rows.filter((row) => row.source === 'HMPS' || row.source === 'Proxmox').map((row) => [row.id, row]))
+  const duplicateIds = new Set<string>()
+  for (const asset of assets.data ?? []) {
+    const row = externalRows.get(String(asset.external_monitor_key))
+    if (!row) continue
+    row.href = '/monitoring?asset=' + encodeURIComponent(String(asset.id))
+    duplicateIds.add('asset:' + String(asset.id))
+  }
+  const visibleRows = rows.filter((row) => !duplicateIds.has(row.id))
+  const resourceRows = visibleRows.filter((row) => row.source !== 'Probe layanan' && row.source !== 'Log Apache')
   const timestamps = rows.map((row) => row.sampledAt).filter((value): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value)))
   const latestSampleAt = timestamps.sort((left, right) => Date.parse(right) - Date.parse(left))[0] ?? null
   const loading = (!assets.data && assets.isPending) || (source === 'live' && !external.data && external.isPending)
@@ -119,7 +142,9 @@ export function useMonitorInventory(environmentId: string, source: string) {
   const stateLabel = (state: string) => ({ online: 'aktif', partial: 'sebagian', stale: 'terlambat', offline: 'offline', not_configured: 'belum dikonfigurasi', connecting: 'menghubungkan' } as Record<string, string>)[state] ?? 'belum diketahui'
   const integrationDetails = `HMPS ${stateLabel(hmpsState)} · Proxmox ${stateLabel(proxmoxState)}`
   return {
-    assets, external, rows, resourceCount: resourceRows.length,
+    assets, external, rows: visibleRows, resourceCount: resourceRows.length,
+    websiteCount: rows.filter((row) => row.source === 'Log Apache').length,
+    serviceCount: rows.filter((row) => row.source === 'Probe layanan').length,
     agentAssetCount: resourceRows.filter((row) => row.source === 'Agent CyberWatch').length,
     hmpsCount: resourceRows.filter((row) => row.source === 'HMPS').length,
     proxmoxCount: resourceRows.filter((row) => row.source === 'Proxmox').length,
@@ -128,14 +153,14 @@ export function useMonitorInventory(environmentId: string, source: string) {
 }
 
 export function MonitorInventoryPanel({ environmentId, source }: { environmentId: string; source: string }) {
-  const { rows, resourceCount, loading, error } = useMonitorInventory(environmentId, source)
+  const { rows, resourceCount, websiteCount, serviceCount, loading, error } = useMonitorInventory(environmentId, source)
   const tableRows = rows.map((row) => [
     <b key={`${row.id}-name`}>{row.name}</b>, row.source, row.type,
     <Status key={`${row.id}-status`} value={row.status} label={row.statusLabel} />,
     row.cpu, row.memory, row.disk, dateTime(row.sampledAt),
   ])
 
-  return <Panel title="Semua monitor" subtitle={`${resourceCount} sumber daya · ${rows.length - resourceCount} probe layanan · sumber dari agent, HMPS, dan Proxmox`}>
+  return <Panel title="Semua monitor" subtitle={`${resourceCount} sumber daya · ${serviceCount} layanan · ${websiteCount} website`}>
     {rows.length > 0 && error && <p className="monitor-source-warning">Sebagian sumber monitor belum berhasil dimuat. Data yang tersedia tetap ditampilkan.</p>}
     <div className="monitor-inventory-table"><DataTable columns={['Nama', 'Sumber', 'Jenis', 'Status', 'CPU', 'Memori', 'Disk', 'Sampel terakhir']} rows={tableRows} loading={loading} error={rows.length ? undefined : error} empty={source === 'demo' ? 'Belum ada aset pada lingkungan Demo · Data ilustratif.' : 'Belum ada monitor yang terdaftar atau terhubung.'} /></div>
   </Panel>
@@ -153,7 +178,7 @@ export function MonitorInventoryMenu({ environmentId, source }: { environmentId:
         <div className="monitor-popover-list">
         {rows.map((row) => <div className="monitor-popover-row" key={row.id}>
           <span className="monitor-popover-icon">{row.source === 'Agent CyberWatch' ? <Server size={15} /> : <Activity size={15} />}</span>
-          <span className="monitor-popover-main"><b>{row.name}</b><small>{row.source} · {row.type}</small><small className="monitor-popover-metrics">CPU {row.cpu} · Memori {row.memory} · Disk {row.disk}</small></span>
+          <span className="monitor-popover-main">{row.href ? <Link to={row.href} onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}>{row.name}</Link> : <b>{row.name}</b>}<small>{row.source} · {row.type}</small><small className="monitor-popover-metrics">{row.traffic ?? ['CPU ' + row.cpu, 'Memori ' + row.memory, 'Disk ' + row.disk].join(' · ')}</small></span>
           <span className="monitor-popover-state"><Status value={row.status} label={row.statusLabel} /><small><Clock3 size={11} />{dateTime(row.sampledAt)}</small></span>
         </div>)}
         </div>

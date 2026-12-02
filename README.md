@@ -168,7 +168,29 @@ Buka `http://127.0.0.1:5173`. API health tersedia di `http://127.0.0.1:4000/heal
 
 ## Data dan integrasi
 
+### Trafik website dan layanan per server
+
+Di **Monitoring Infrastruktur**, pilih server untuk melihat metrik host, probe layanan, serta request dan error 5xx per website. Tampilan trafik yang sama tersedia di Ringkasan, Monitoring Keamanan, detail aset, dan Laporan. Alert HTTP menyertakan nama website jika log sumber menyediakan nama tersebut. Panel laporan trafik mencakup satu jam terakhir, mengikuti jendela pengumpulan trafik.
+
+Pada setiap server Apache yang dikelola, masukkan [konfigurasi log CyberWatch](backend/agent/apache-cyberwatch.conf) di konfigurasi global Apache, lalu muat ulang Apache. Arahkan `traffic_log_path` pada konfigurasi agent server itu ke `logs/cyberwatch-websites.log` dengan path absolut. Daftarkan setiap agent ke aset servernya sendiri. Agent mengirim jumlah request dan error per website, tanpa alamat IP, URL halaman, atau isi request. Log lama berformat Common ditampilkan sebagai website belum teridentifikasi. Layanan lain terlihat setelah probe yang sesuai dikonfigurasi.
+
+Untuk layanan TCP tambahan, administrator membuka **Daftar Aset → detail server → Tambah layanan TCP**. Daftarkan nama layanan dan kode seperti `tcp_postgresql`, lalu tambahkan `"tcp_probes": { "tcp_postgresql": 5432 }` ke `backend/agent/config.json` pada server tersebut. Mulai ulang agent agar ia memeriksa port lokal itu. Status menunjukkan hasil koneksi TCP.
+
+### Menghubungkan website dan layanan HMPS atau Proxmox
+
+Di **Monitoring Infrastruktur → Server HMPS dan Proxmox**, pilih **Daftarkan sebagai aset** untuk mengaitkan identitas host atau VM dari integrasi. Buka **Atur agent dan layanan** pada baris server yang sama. Angka jaringan HMPS berupa laju transfer. Jika Proxmox menyediakan penghitung jaringan, angka ditampilkan sebagai total byte. Jumlah request HTTP dihitung dari log website pada bagian terpisah.
+
+1. Di detail aset, pilih **Enroll agent** dan simpan token di server yang sesuai. Untuk website yang berjalan di dalam VM atau kontainer Proxmox, jalankan agent di dalam VM atau kontainer tersebut. Gunakan agent di node hanya untuk layanan dan web server yang memang berjalan di node.
+2. Salin `main.py`, `requirements.txt`, dan `config.example.json` ke host itu. Buat `config.json` dari contoh, isi token aset, set `api_url` ke alamat HTTPS CyberWatch yang bisa dijangkau host, dan gunakan `"probes": []` untuk menonaktifkan probe bawaan khusus lab Laragon. Backend lab yang hanya mendengarkan loopback memerlukan jalur HTTPS yang disetujui sebelum host lain bisa mengirim data.
+3. Gunakan format log [Apache](backend/agent/apache-cyberwatch.conf) atau [Nginx](backend/agent/nginx-cyberwatch.conf). Arahkan `traffic_log_path` ke file agregasi dan beri akun agent akses baca ke file tersebut. Tambahkan port ke `tcp_probes` setelah probe layanan didaftarkan pada asetnya.
+4. Instal dependensi pada lingkungan Python host dan jalankan `python3 main.py` dari direktori agent. Panel server menampilkan status sumber log dan layanan setelah sampel pertama masuk.
+
 - Agent mengirim heartbeat, telemetry host, dan hasil probe ke API; ia tidak dapat membaca database aplikasi.
+- Pada Windows Laragon, setup agent otomatis mencari `logs/access.log` Apache yang aktif. Jika lokasinya berbeda, set `CYBERWATCH_APACHE_ACCESS_LOG` sebelum `npm run setup:agent`. Agent mengubah baris Apache menjadi jumlah request dan error 5xx per menit; baris mentah dan alamat IP tidak dikirim. Jendela trafik disimpan 24 jam.
+- Rule `security.http_traffic_anomaly` membuka alert dugaan anomali bila satu menit memuat sedikitnya 120 request dan 20% error 5xx, atau mencapai dua kali ambang request (default 240 request/menit). Ini sinyal lonjakan/beban, bukan bukti bahwa serangan DDoS terjadi. Kondisi pulih setelah dua jendela menit normal yang berurutan.
+- Rule `security.password_spray` membuka alert bila satu sumber memiliki sedikitnya lima akun berbeda dengan login gagal dalam lima menit. Identitas sumber disimpan sebagai HMAC pseudonim; worker memulihkan kondisi setelah lima menit tanpa login gagal baru.
+- Halaman Monitoring Keamanan menunjukkan konektivitas dan aktivitas terbaru dua sumber tersebut. Halaman Alert menyertakan ringkasan bukti agar operator dapat menilai alert dan menghubungkannya dengan insiden.
+- Probe MySQL dan API CyberWatch membuka satu alert per gangguan setelah tiga kegagalan berturut-turut secara default. Dua probe sukses menandai kondisi pulih dengan status triage tetap tercatat. Jalankan migrasi sebelum menjalankan API dan worker versi ini. Untuk memantau kegagalan total API ingest atau database CyberWatch sendiri, gunakan monitor independen yang bisa mengirim peringatan tanpa kedua komponen tersebut.
 - Integrasi HMPS dan Proxmox berjalan dari backend. Proxmox menggunakan endpoint monitoring GET read-only; token tidak dikirim ke browser.
 - Backup mencakup database lab yang dikonfigurasi. Berkas diverifikasi dengan ukuran, header, dan SHA-256.
 - Uji pemulihan dibatasi ke `bgcw_recovery`; data utama tidak dipakai sebagai target restore.

@@ -78,7 +78,17 @@ paths:
       parameters:
         - $ref: '#/components/parameters/environmentId'
       responses:
-        '200': { description: Status freshness agent dan layanan }
+        '200': { description: 'Kesegaran agent dan status layanan healthy, degraded, unavailable, atau unknown beserta last_known_status.' }
+  /api/v1/ingest/service-checks:
+    post:
+      security:
+        - agentBearer: []
+      summary: Terima probe layanan dan evaluasi alert gangguan secara atomik
+      responses:
+        '202': { description: Probe tersimpan. Hanya sampel segar yang lebih baru mengubah kondisi layanan. }
+        '200': { description: Probe duplikat diterima tanpa evaluasi ulang. }
+        '401': { description: Kredensial agent tidak valid atau tidak lagi aktif. }
+        '422': { description: Probe tidak valid atau layanan belum dikonfigurasi untuk aset agent. }
   /api/v1/assets:
     get:
       summary: Inventaris aset aktif
@@ -126,6 +136,34 @@ paths:
         - { in: query, name: category, schema: { type: string } }
       responses:
         '200': { description: Event terfilter dan metadata pagination }
+  /api/v1/security/sources:
+    get:
+      summary: Status log trafik Apache dan autentikasi CyberWatch
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+      responses:
+        '200': { description: Status konektivitas sumber dan ringkasan satu jam }
+  /api/v1/ingest/traffic-windows:
+    post:
+      summary: Kirim agregat trafik Apache per menit dan per website dari agent terdaftar
+      security:
+        - agentBearer: []
+      responses:
+        '202': { description: Jendela trafik diterima atau dilewati bila terlambat }
+        '422': { description: Jendela belum lengkap atau jumlah tidak valid }
+  /api/v1/monitoring/websites:
+    get:
+      summary: Trafik HTTP satu jam terakhir per server dan website
+      parameters:
+        - $ref: '#/components/parameters/environmentId'
+      responses:
+        '200': { description: Jumlah request, error 5xx, cakupan, dan status sumber log }
+  /api/v1/integrations/monitoring/assets:
+    post:
+      summary: Kaitkan server HMPS atau Proxmox dengan aset live (ADM)
+      responses:
+        '200': { description: Aset baru atau pengaitan yang sudah ada }
+        '404': { description: Server tidak tersedia dari integrasi }
   /api/v1/alerts:
     get:
       summary: Alert dengan severity, kondisi, dan triage terpisah
@@ -188,6 +226,9 @@ paths:
         '403': { description: Akses tidak diizinkan }
 components:
   securitySchemes:
+    agentBearer:
+      type: http
+      scheme: bearer
     sessionCookie:
       type: apiKey
       in: cookie

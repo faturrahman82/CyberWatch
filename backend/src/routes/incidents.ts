@@ -8,6 +8,26 @@ import type { Express } from 'express'
 export function registerIncidentsRoutes(app: Express, context: ApiRouteContext) {
   const { auth, roles, data, problem, validate, audit, pathParam, scope } = context;
 
+  app.get("/api/v1/security/sources", auth, async (req, res) => {
+    const environment = await scope(req); if (!environment) return data(res, { sources: [] });
+    const now = new Date();
+    const hourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+    const [latestTraffic, trafficSummary, latestLoginEvent, failedLogins, successfulLogins] = await Promise.all([
+      prisma.trafficWindow.findFirst({ where: { asset: { environmentId: environment.id } }, include: { asset: { select: { name: true } } }, orderBy: [{ windowStart: "desc" }, { receivedAt: "desc" }] }),
+      prisma.trafficWindow.aggregate({ where: { asset: { environmentId: environment.id }, windowStart: { gte: hourAgo } }, _sum: { requestCount: true, error5xxCount: true }, _count: { _all: true } }),
+      prisma.securityEvent.findFirst({ where: { environmentId: environment.id, source: "application", category: { in: ["security.login_failed", "security.login_succeeded"] } }, orderBy: { observedAt: "desc" }, select: { observedAt: true } }),
+      prisma.securityEvent.count({ where: { environmentId: environment.id, source: "application", category: "security.login_failed", observedAt: { gte: hourAgo } } }),
+      prisma.securityEvent.count({ where: { environmentId: environment.id, source: "application", category: "security.login_succeeded", observedAt: { gte: hourAgo } } }),
+    ]);
+    const trafficFresh = latestTraffic && now.getTime() - latestTraffic.receivedAt.getTime() <= 180_000;
+    const requestCount = trafficSummary._sum.requestCount ?? 0;
+    const errorCount = trafficSummary._sum.error5xxCount ?? 0;
+    data(res, { environment: { id: environment.publicId, name: environment.name, source: environment.source }, sources: [
+      { key: "apache_access_log", name: "Log trafik Apache", status: environment.source === "demo" ? "not_configured" : !latestTraffic ? "waiting" : trafficFresh ? "online" : "stale", asset: latestTraffic?.asset.name ?? null, last_seen_at: latestTraffic?.receivedAt.toISOString() ?? null, last_window_start: latestTraffic?.windowStart.toISOString() ?? null, requests_last_hour: requestCount, errors_5xx_last_hour: errorCount, error_rate_percent: requestCount ? Number((errorCount / requestCount * 100).toFixed(1)) : 0, windows_last_hour: trafficSummary._count._all },
+      { key: "cyberwatch_login", name: "Log autentikasi CyberWatch", status: environment.source === "live" ? "connected" : "not_configured", last_event_at: latestLoginEvent?.observedAt.toISOString() ?? null, failed_last_hour: failedLogins, succeeded_last_hour: successfulLogins },
+    ] });
+  });
+
   app.get("/api/v1/events", auth, async (req, res) => {
     const environment = await scope(req); if (!environment) return data(res, []);
     const page = Math.max(1, Number(req.query.page) || 1); const pageSize = Math.min(100, Math.max(1, Number(req.query.page_size) || 25));
@@ -27,9 +47,12 @@ export function registerIncidentsRoutes(app: Express, context: ApiRouteContext) 
     const status = typeof req.query.status === "string" ? req.query.status : undefined;
     const severity = typeof req.query.severity === "string" && ["low", "medium", "high", "critical"].includes(req.query.severity) ? req.query.severity : undefined;
     const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 100) : "";
-    const where: Prisma.AlertWhereInput = { environmentId: environment.id, ...(status ? { triageStatus: status } : {}), ...(severity ? { severity } : {}), ...(search ? { OR: [{ episodeKey: { contains: search } }, { rule: { name: { contains: search } } }, { asset: { name: { contains: search } } }] } : {}) };
+    const where: Prisma.AlertWhereInput = { environmentId: environment.id, ...(status ? { triageStatus: status } : {}), ...(severity ? { severity } : {}), ...(search ? { OR: [
+      { episodeKey: { contains: search } }, { rule: { name: { contains: search } } }, { asset: { name: { contains: search } } },
+      { evidence: { path: "$.website", string_contains: search.toLowerCase() } },
+    ] } : {}) };
     const [alerts, total] = await Promise.all([prisma.alert.findMany({ where, include: { asset: true, rule: true }, orderBy: [{ severity: "desc" }, { lastSeenAt: "desc" }], take: 100 }), prisma.alert.count({ where })]);
-    data(res, alerts.map((alert) => ({ id: alert.publicId, rule: alert.rule.name, rule_version: alert.ruleVersion, category: alert.rule.category, asset: alert.asset?.name ?? "—", severity: alert.severity, status: alert.triageStatus, condition: alert.conditionState, event_count: alert.eventCount.toString(), first_seen_at: alert.firstSeenAt.toISOString(), last_seen_at: alert.lastSeenAt.toISOString(), version: alert.version })), 200, { total, page: 1, page_size: alerts.length });
+    data(res, alerts.map((alert) => ({ id: alert.publicId, rule: alert.rule.name, rule_version: alert.ruleVersion, category: alert.rule.category, asset: alert.asset?.name ?? "—", severity: alert.severity, status: alert.triageStatus, condition: alert.conditionState, event_count: alert.eventCount.toString(), first_seen_at: alert.firstSeenAt.toISOString(), last_seen_at: alert.lastSeenAt.toISOString(), evidence: alert.evidence, version: alert.version })), 200, { total, page: 1, page_size: alerts.length });
   });
   app.post("/api/v1/alerts/:id/triage", auth, roles("ADM", "ANA"), async (req, res) => {
     const input = validate(z.object({ action: z.enum(["acknowledged", "dismissed", "resolved"]), reason: z.string().trim().max(500).optional(), version: z.number().int().positive() }), req.body, res); if (!input) return;
@@ -47,6 +70,9 @@ export function registerIncidentsRoutes(app: Express, context: ApiRouteContext) 
     const alert = await prisma.alert.findUnique({ where: { publicId: pathParam(req, "id") } }); if (!alert) return problem(res, 404, "NOT_FOUND", "Alert tidak ditemukan.");
     if (alert.triageStatus === "dismissed" || alert.triageStatus === "resolved") return problem(res, 409, "ALERT_NOT_ACTIONABLE", "Alert yang dihentikan atau selesai tidak dapat ditautkan ke insiden baru.");
     const result = await prisma.$transaction(async (tx) => {
+      if (alert.assetId !== null) {
+        await tx.$queryRaw`SELECT id FROM assets WHERE id = ${alert.assetId} FOR UPDATE`;
+      }
       await tx.$queryRaw<Array<{ id: bigint }>>`SELECT id FROM alerts WHERE id = ${alert.id} FOR UPDATE`;
       const prior = await tx.incidentAlert.findFirst({ where: { alertId: alert.id, incident: { status: { notIn: ["closed", "resolved"] } } }, include: { incident: true } });
       if (prior) return { incident: prior.incident, created: false };

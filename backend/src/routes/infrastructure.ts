@@ -6,18 +6,28 @@ import { Prisma } from '../generated/prisma/client.js'
 import type { ApiRouteContext } from './context.js'
 import type { Express, NextFunction, Request, Response } from 'express'
 import { rateLimit } from 'express-rate-limit'
+import { evaluateServiceProbe, serviceHealth, serviceProbes } from '../service-monitoring.js'
+import { evaluateTrafficWindow } from '../traffic-detection.js'
 
 type AgentRequest = Request & { agent?: { id: bigint; assetId: bigint; publicId: string } }
 const agentIngestLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 600,
+  limit: 1800,
   keyGenerator: (req) => (req as AgentRequest).agent?.id.toString() ?? 'unauthenticated',
   standardHeaders: 'draft-8',
   legacyHeaders: false,
 })
+const customProbeKey = z.string().regex(/^tcp_[a-z0-9_]{1,48}$/);
 
 export function registerInfrastructureRoutes(app: Express, context: ApiRouteContext) {
   const { auth, roles, data, problem, validate, audit, pathParam, scope, freshness, staleSeconds } = context;
+
+  const serviceMaxAgeMs = staleSeconds * 2 * 1000;
+  const describeService = (service: Parameters<typeof serviceHealth>[0] & { checks: { observedAt: Date; result: string; latencyMs: number | null }[] }) => {
+    const { status, lastKnown } = serviceHealth(service, Date.now(), serviceMaxAgeMs);
+    const latest = service.checks[0];
+    return { status, lastKnown, checkedAt: (service.probeObservedAt ?? latest?.observedAt)?.toISOString() ?? null, latencyMs: latest?.latencyMs ?? null };
+  };
 
   app.get("/api/v1/overview", auth, async (req, res) => {
     const environment = await scope(req);
@@ -26,7 +36,7 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     const [assets, agents, alerts, incidents, metrics, rulesCount] = await Promise.all([
       prisma.asset.count({ where: { environmentId: environment.id, archivedAt: null } }),
       prisma.agent.findMany({ where: { asset: { environmentId: environment.id, archivedAt: null }, revokedAt: null }, select: { lastFreshHeartbeatAt: true, createdAt: true } }),
-      prisma.alert.count({ where: { environmentId: environment.id, severity: { in: ["high", "critical"] }, triageStatus: { notIn: ["dismissed", "resolved"] } } }),
+      prisma.alert.count({ where: { environmentId: environment.id, severity: { in: ["high", "critical"] }, conditionState: "active", triageStatus: { notIn: ["dismissed", "resolved"] } } }),
       prisma.incident.count({ where: { environmentId: environment.id, status: { notIn: ["closed", "resolved"] } } }),
       prisma.$queryRaw<Array<{ bucket_at: Date; last_observed_at: Date; cpu: Prisma.Decimal | null; ram: Prisma.Decimal | null; disk: Prisma.Decimal | null; sample_count: bigint }>>`
         SELECT FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(m.observed_at) / 300) * 300) AS bucket_at,
@@ -52,13 +62,50 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     data(res, { environment: environment.publicId, environment_name: environment.name, source: environment.source, demo: environment.source === "demo", total_assets: assets, online_agents: online, total_agents: agents.length, unknown_agents: states.filter((state) => state === "unknown").length, stale_agents: states.filter((state) => state === "stale").length, offline_agents: states.filter((state) => state === "offline").length, critical_alerts: alerts, open_incidents: incidents, active_rules: rulesCount, availability: agents.length ? Number(((online / agents.length) * 100).toFixed(1)) : null, coverage: agents.length ? Math.round((agents.filter((agent) => agent.lastFreshHeartbeatAt).length / agents.length) * 100) : 0, last_updated_at: metrics.at(-1)?.last_observed_at.toISOString() ?? null, metrics: chart, generated_at: new Date(now).toISOString() });
   });
 
+  app.get("/api/v1/monitoring/websites", auth, async (req, res) => {
+    const environment = await scope(req);
+    if (!environment) return data(res, []);
+    const assets = await prisma.asset.findMany({
+      where: { environmentId: environment.id, archivedAt: null },
+      select: { id: true, publicId: true, name: true },
+    });
+    const now = Date.now();
+    const assetIds = assets.map((asset) => asset.id);
+    const [sources, counts] = await Promise.all([
+      prisma.trafficWindow.groupBy({
+        by: ["assetId", "website"], where: { assetId: { in: assetIds } }, _max: { receivedAt: true },
+      }),
+      prisma.trafficWindow.groupBy({
+        by: ["assetId", "website"],
+        where: { assetId: { in: assetIds }, windowStart: { gte: new Date(Math.floor(now / 60_000) * 60_000 - 3_600_000) } },
+        _sum: { requestCount: true, error5xxCount: true }, _count: true,
+      }),
+    ]);
+    const byAsset = new Map(assets.map((asset) => [asset.id, asset]));
+    const bySource = new Map(counts.map((row) => [`${row.assetId}:${row.website}`, row]));
+    data(res, sources.map((row) => {
+      const asset = byAsset.get(row.assetId)!;
+      const count = bySource.get(`${row.assetId}:${row.website}`);
+      const receivedAt = row._max.receivedAt!;
+      return {
+        asset_id: asset.publicId, server: asset.name, website: row.website || null,
+        status: now - receivedAt.getTime() <= 180_000 ? "online" : "stale",
+        received_at: receivedAt.toISOString(), windows: count?._count ?? 0,
+        requests: count?._sum.requestCount ?? null, errors: count?._sum.error5xxCount ?? null,
+      };
+    }).sort((a, b) => a.server.localeCompare(b.server) || (a.website ?? "").localeCompare(b.website ?? "")));
+  });
+
   app.get("/api/v1/monitoring", auth, async (req, res) => {
     const environment = await scope(req);
     if (!environment) return data(res, []);
-    const assets = await prisma.asset.findMany({ where: { environmentId: environment.id, archivedAt: null }, include: { agents: { orderBy: { createdAt: "desc" }, take: 1 }, services: { where: { active: true }, include: { checks: { orderBy: { observedAt: "desc" }, take: 1 } } }, metrics: { orderBy: { observedAt: "desc" }, take: 1 } }, orderBy: { name: "asc" } });
+    const assets = await prisma.asset.findMany({ where: { environmentId: environment.id, archivedAt: null }, include: { agents: { orderBy: { createdAt: "desc" }, take: 1 }, services: { where: { active: true }, include: { checks: { orderBy: [{ observedAt: "desc" }, { id: "asc" }], take: 1 } } }, metrics: { orderBy: { observedAt: "desc" }, take: 1 } }, orderBy: { name: "asc" } });
     data(res, assets.map((asset) => {
       const agent = asset.agents[0]; const metric = asset.metrics[0];
-      return { id: asset.publicId, name: asset.name, type: asset.type, criticality: asset.criticality, agent_status: freshness(agent?.lastFreshHeartbeatAt), agent_seen_at: agent?.lastFreshHeartbeatAt?.toISOString() ?? null, cpu_pct: metric?.cpuPct == null ? null : Number(metric.cpuPct), ram_pct: metric?.ramPct == null ? null : Number(metric.ramPct), disk_pct: metric?.diskPct == null ? null : Number(metric.diskPct), metric_at: metric?.observedAt.toISOString() ?? null, services: asset.services.map((service) => ({ id: service.publicId, name: service.name, status: !service.checks[0] || Date.now() - service.checks[0].observedAt.getTime() > staleSeconds * 2 * 1000 ? "unknown" : service.checks[0].result, checked_at: service.checks[0]?.observedAt.toISOString() ?? null, latency_ms: service.checks[0]?.latencyMs ?? null })) };
+      return { id: asset.publicId, name: asset.name, external_monitor_key: asset.externalMonitorKey, type: asset.type, criticality: asset.criticality, agent_status: freshness(agent?.lastFreshHeartbeatAt), agent_seen_at: agent?.lastFreshHeartbeatAt?.toISOString() ?? null, cpu_pct: metric?.cpuPct == null ? null : Number(metric.cpuPct), ram_pct: metric?.ramPct == null ? null : Number(metric.ramPct), disk_pct: metric?.diskPct == null ? null : Number(metric.diskPct), metric_at: metric?.observedAt.toISOString() ?? null, services: asset.services.map((service) => {
+        const { status, lastKnown, checkedAt, latencyMs } = describeService(service);
+        return { id: service.publicId, name: service.name, status, last_known_status: lastKnown, checked_at: checkedAt, latency_ms: latencyMs };
+      }) };
     }));
   });
 
@@ -84,6 +131,26 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     });
     data(res, asset, 201);
   });
+  app.post("/api/v1/assets/:id/services", auth, roles("ADM"), async (req, res) => {
+    const input = validate(z.object({ name: z.string().trim().min(2).max(120), probe_config_key: customProbeKey }).strict(), req.body, res);
+    if (!input) return;
+    const asset = await prisma.asset.findFirst({
+      where: { publicId: pathParam(req, "id"), archivedAt: null, environment: { active: true, source: "live" } },
+    });
+    if (!asset) return problem(res, 404, "NOT_FOUND", "Aset live tidak ditemukan.");
+    const service = await prisma.$transaction(async (tx) => {
+      const active = await tx.$queryRaw<{ id: bigint }[]>`SELECT id FROM assets WHERE id = ${asset.id} AND archived_at IS NULL FOR UPDATE`;
+      if (!active.length) return null;
+      const saved = await tx.service.create({ data: {
+        publicId: ulid(), assetId: asset.id, name: input.name, probeConfigKey: input.probe_config_key,
+      } });
+      await audit(tx, req, "service.created", "service", saved.publicId);
+      return saved;
+    });
+    if (!service) return problem(res, 404, "NOT_FOUND", "Aset live tidak ditemukan.");
+    data(res, { id: service.publicId, name: service.name, probe_config_key: service.probeConfigKey }, 201);
+  });
+
   app.patch("/api/v1/assets/:id", auth, roles("ADM"), async (req, res) => {
     const input = validate(z.object({ name: z.string().trim().min(2).max(120).optional(), type: z.enum(["server", "database", "network", "application", "backup"]).optional(), criticality: z.enum(["low", "medium", "high", "critical"]).optional(), location: z.string().trim().max(120).nullable().optional() }).refine((body) => Object.keys(body).length > 0), req.body, res); if (!input) return;
     const asset = await prisma.asset.findFirst({ where: { publicId: pathParam(req, "id"), archivedAt: null, environment: { source: "live" } } });
@@ -110,10 +177,13 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     res.sendStatus(204);
   });
   app.get("/api/v1/assets/:id", auth, async (req, res) => {
-    const asset = await prisma.asset.findFirst({ where: { publicId: pathParam(req, "id"), archivedAt: null }, include: { environment: true, agents: { orderBy: { createdAt: "desc" } }, services: { where: { active: true }, include: { checks: { orderBy: { observedAt: "desc" }, take: 1 } } }, metrics: { orderBy: { observedAt: "desc" }, take: 48 } } });
+    const asset = await prisma.asset.findFirst({ where: { publicId: pathParam(req, "id"), archivedAt: null }, include: { environment: true, agents: { orderBy: { createdAt: "desc" } }, services: { where: { active: true }, include: { checks: { orderBy: [{ observedAt: "desc" }, { id: "asc" }], take: 1 } } }, metrics: { orderBy: { observedAt: "desc" }, take: 48 } } });
     if (!asset) return problem(res, 404, "NOT_FOUND", "Aset tidak ditemukan.");
     const latestAgent = asset.agents.find((agent) => !agent.revokedAt);
-    data(res, { id: asset.publicId, name: asset.name, type: asset.type, criticality: asset.criticality, location: asset.location, environment: asset.environment.name, source: asset.environment.source, agent_status: freshness(latestAgent?.lastFreshHeartbeatAt), agents: asset.agents.map((agent) => ({ id: agent.publicId, name: agent.name, revoked: Boolean(agent.revokedAt), last_seen_at: agent.lastFreshHeartbeatAt?.toISOString() ?? null })), services: asset.services.map((service) => ({ id: service.publicId, name: service.name, probeConfigKey: service.probeConfigKey, status: !service.checks[0] || Date.now() - service.checks[0].observedAt.getTime() > staleSeconds * 2 * 1000 ? "unknown" : service.checks[0].result, checkedAt: service.checks[0]?.observedAt.toISOString() ?? null, latencyMs: service.checks[0]?.latencyMs ?? null })), metrics: asset.metrics.map((point) => ({ at: point.observedAt.toISOString(), cpu: point.cpuPct === null ? null : Number(point.cpuPct), memory: point.ramPct === null ? null : Number(point.ramPct), disk: point.diskPct === null ? null : Number(point.diskPct) })) });
+    data(res, { id: asset.publicId, name: asset.name, type: asset.type, criticality: asset.criticality, location: asset.location, environment: asset.environment.name, source: asset.environment.source, agent_status: freshness(latestAgent?.lastFreshHeartbeatAt), agents: asset.agents.map((agent) => ({ id: agent.publicId, name: agent.name, revoked: Boolean(agent.revokedAt), last_seen_at: agent.lastFreshHeartbeatAt?.toISOString() ?? null })), services: asset.services.map((service) => {
+      const { lastKnown, ...health } = describeService(service);
+      return { id: service.publicId, name: service.name, probeConfigKey: service.probeConfigKey, lastKnownStatus: lastKnown, ...health };
+    }), metrics: asset.metrics.map((point) => ({ at: point.observedAt.toISOString(), cpu: point.cpuPct === null ? null : Number(point.cpuPct), memory: point.ramPct === null ? null : Number(point.ramPct), disk: point.diskPct === null ? null : Number(point.diskPct) })) });
   });
   app.post("/api/v1/assets/:id/agents", auth, roles("ADM"), async (req, res) => {
     const input = validate(z.object({ name: z.string().trim().min(2).max(120) }), req.body, res); if (!input) return;
@@ -167,13 +237,70 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     } catch (error) { if ((error as { code?: string }).code === "P2002") return data(res, { accepted: true, duplicate: true }, 200); throw error; }
   });
   app.post("/api/v1/ingest/service-checks", bearer, agentIngestLimiter, async (req, res) => {
-    const input = validate(z.object({ event_id: ingestId, probe_config_key: z.enum(["mysql_laragon", "cyberwatch_api"]), observed_at: z.string().datetime(), result: z.enum(["online", "offline"]), latency_ms: z.number().int().nonnegative().max(120000).nullable(), reason_code: z.enum(["connection_refused", "timeout", "unavailable"]).nullable() }), req.body, res); if (!input) return;
+    const input = validate(z.object({ event_id: ingestId, probe_config_key: z.union([z.enum(serviceProbes), customProbeKey]), observed_at: z.string().datetime(), result: z.enum(["online", "offline"]), latency_ms: z.number().int().nonnegative().max(120000).nullable(), reason_code: z.enum(["connection_refused", "timeout", "unavailable"]).nullable() }), req.body, res);
+    if (!input) return;
     const agent = (req as AgentRequest).agent!;
-    const service = await prisma.service.findFirst({ where: { assetId: agent.assetId, probeConfigKey: input.probe_config_key, active: true } });
-    if (!service) return problem(res, 422, "SERVICE_NOT_CONFIGURED", "Probe layanan belum dikonfigurasi untuk aset ini.");
+    const observedAt = new Date(input.observed_at);
+    const receivedAt = new Date();
+    if (observedAt.getTime() > receivedAt.getTime() + 300_000) return problem(res, 422, "FUTURE_TIMESTAMP", "Waktu probe terlalu jauh di masa depan.");
+
     try {
-      await prisma.serviceCheck.create({ data: { serviceId: service.id, eventId: input.event_id, observedAt: new Date(input.observed_at), result: input.result, latencyMs: input.latency_ms, reasonCode: input.reason_code } });
-      await prisma.agent.update({ where: { id: agent.id }, data: { lastReceivedAt: new Date() } });
+      const outcome = await prisma.$transaction(async (tx) => {
+        // Use the same lock order as asset archival and serialize probes from agents on this asset.
+        const assets = await tx.$queryRaw<{ id: bigint }[]>`
+          SELECT id FROM assets WHERE id = ${agent.assetId} AND archived_at IS NULL FOR UPDATE
+        `;
+        if (!assets.length) return "unauthorized";
+        const service = await tx.service.findUnique({
+          where: { assetId_probeConfigKey: { assetId: agent.assetId, probeConfigKey: input.probe_config_key } },
+          include: { asset: { select: { environmentId: true } } },
+        });
+        if (!service?.active) return "not_configured";
+        const sender = await tx.agent.updateMany({ where: { id: agent.id, revokedAt: null }, data: { lastReceivedAt: receivedAt } });
+        if (!sender.count) return "unauthorized";
+        const probe = await tx.serviceCheck.create({ data: {
+          serviceId: service.id, eventId: input.event_id, observedAt, receivedAt,
+          result: input.result, latencyMs: input.latency_ms, reasonCode: input.reason_code,
+        } });
+        await evaluateServiceProbe(tx, service, probe, receivedAt, serviceMaxAgeMs);
+        return "accepted";
+      });
+      if (outcome === "unauthorized") return problem(res, 401, "AGENT_UNAUTHORIZED", "Agent atau aset tidak lagi aktif.");
+      if (outcome === "not_configured") return problem(res, 422, "SERVICE_NOT_CONFIGURED", "Probe layanan belum dikonfigurasi untuk aset ini.");
+      data(res, { accepted: true }, 202);
+    } catch (error) { if ((error as { code?: string }).code === "P2002") return data(res, { accepted: true, duplicate: true }, 200); throw error; }
+  });
+  app.post("/api/v1/ingest/traffic-windows", bearer, agentIngestLimiter, async (req, res) => {
+    const input = validate(z.object({
+      window_start: z.string().datetime(), request_count: z.number().int().min(0).max(1_000_000),
+      error_5xx_count: z.number().int().min(0).max(1_000_000),
+      website: z.string().trim().toLowerCase().max(253).regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/).optional(),
+    }).strict().refine((body) => body.error_5xx_count <= body.request_count, { path: ["error_5xx_count"], message: "Jumlah error melebihi jumlah request." }), req.body, res);
+    if (!input) return;
+    const windowStart = new Date(input.window_start);
+    const receivedAt = new Date();
+    if (windowStart.getUTCSeconds() !== 0 || windowStart.getUTCMilliseconds() !== 0 || windowStart.getTime() + 60_000 > receivedAt.getTime()) {
+      return problem(res, 422, "INVALID_TRAFFIC_WINDOW", "Kirim hanya jendela menit UTC yang sudah lengkap.");
+    }
+    if (receivedAt.getTime() - windowStart.getTime() > 180_000) return data(res, { accepted: false, stale: true }, 202);
+    const agent = (req as AgentRequest).agent!;
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        const assets = await tx.$queryRaw<{ id: bigint; public_id: string; environment_id: bigint }[]>`
+          SELECT id, public_id, environment_id FROM assets WHERE id = ${agent.assetId} AND archived_at IS NULL FOR UPDATE
+        `;
+        const asset = assets[0];
+        if (!asset) return "unauthorized";
+        const sender = await tx.agent.updateMany({ where: { id: agent.id, assetId: asset.id, revokedAt: null }, data: { lastReceivedAt: receivedAt } });
+        if (!sender.count) return "unauthorized";
+        const saved = await tx.trafficWindow.create({ data: {
+          assetId: asset.id, windowStart, receivedAt, website: input.website ?? "",
+          requestCount: input.request_count, error5xxCount: input.error_5xx_count,
+        } });
+        await evaluateTrafficWindow(tx, { id: asset.id, publicId: asset.public_id, environmentId: asset.environment_id }, saved);
+        return "accepted";
+      });
+      if (result === "unauthorized") return problem(res, 401, "AGENT_UNAUTHORIZED", "Agent atau aset tidak lagi aktif.");
       data(res, { accepted: true }, 202);
     } catch (error) { if ((error as { code?: string }).code === "P2002") return data(res, { accepted: true, duplicate: true }, 200); throw error; }
   });
@@ -186,7 +313,7 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
       const event = await prisma.$transaction(async (tx) => {
         const actorRef = input.actor_ref ? `[redacted:${createHash("sha256").update(input.actor_ref).digest("hex").slice(0, 12)}]` : null;
         const created = await tx.securityEvent.create({ data: { environmentId: asset.environmentId, assetId: asset.id, source: "agent", eventId: input.event_id, category: input.category, actorRef, observedAt: new Date(input.observed_at), metadata: input.metadata ?? undefined } });
-        const rule = await tx.detectionRule.findFirst({ where: { enabled: true, category: input.category } });
+        const rule = await tx.detectionRule.findFirst({ where: { enabled: true, category: input.category, key: { notIn: serviceProbes.map((key) => `service.${key}`) } } });
         if (rule) {
           const config = rule.config && typeof rule.config === "object" && !Array.isArray(rule.config) ? rule.config as Record<string, unknown> : {};
           const windowMinutes = Math.min(60, Math.max(1, Number(config.window_minutes ?? 10)));

@@ -20,6 +20,8 @@ import { z } from "zod";
 import { Prisma } from "./generated/prisma/client.js";
 import { prisma } from "./db.js";
 import { PrismaSessionStore } from "./session-store.js";
+import { pseudonymizeSource } from "./security-detection.js";
+import { evaluatePasswordSpray } from "./security-detection.js";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -28,6 +30,13 @@ const unsafe = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const staleSeconds = Number(process.env.AGENT_STALE_SECONDS ?? 90);
 const sessionCookieName = process.env.SESSION_SECURE === "true" ? "__Host-cyberwatch.sid" : "cyberwatch.sid";
 const limiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 180, standardHeaders: "draft-8", legacyHeaders: false });
+const labDashboardLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 900,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  keyGenerator: (req) => req.session.userId!,
+});
 const pathParam = (req: Request, name: string) => {
   const value = req.params[name];
   return Array.isArray(value) ? value[0] ?? "" : value ?? "";
@@ -65,6 +74,9 @@ app.use(session({
 }));
 app.use((req, res, next) => {
   if (req.path.startsWith("/api/v1/ingest/")) return next();
+  if (process.env.NODE_ENV === "development" && req.method === "GET" && req.session.userId) {
+    return labDashboardLimiter(req, res, next);
+  }
   return limiter(req, res, next);
 });
 
@@ -91,13 +103,18 @@ const audit = (tx: Pick<typeof prisma, "auditLog">, req: Request, action: string
     metadata: metadata ? safe(metadata) as Prisma.InputJsonValue : undefined,
   },
 });
-const recordApplicationEvent = async (req: Request, category: string, actor: string, metadata: Record<string, string>) => {
+const recordApplicationEvent = async (req: Request, category: string, actor: string, metadata: Record<string, string>, sourceIdentifier?: string) => {
   const environment = await prisma.environment.findFirst({ where: { active: true, source: "live" }, orderBy: { name: "asc" } });
   if (!environment) return;
   const actorRef = `[redacted:${createHash("sha256").update(actor).digest("hex").slice(0, 12)}]`;
   const observedAt = new Date();
   await prisma.$transaction(async (tx) => {
-    const event = await tx.securityEvent.create({ data: { environmentId: environment.id, source: "application", eventId: ulid(), category, actorRef, observedAt, metadata: safe(metadata) as Prisma.InputJsonValue } });
+    if (category === "security.login_failed") {
+      await tx.$queryRaw`SELECT id FROM environments WHERE id = ${environment.id} FOR UPDATE`;
+    }
+    const sourceRef = pseudonymizeSource(sourceIdentifier ?? (category === "security.login_failed" ? req.ip : undefined));
+    const event = await tx.securityEvent.create({ data: { environmentId: environment.id, source: "application", eventId: ulid(), category, actorRef, sourceRef, observedAt, metadata: safe(metadata) as Prisma.InputJsonValue } });
+    if (category === "security.login_failed" && sourceRef) await evaluatePasswordSpray(tx, event as typeof event & { sourceRef: string });
     const rule = await tx.detectionRule.findFirst({ where: { enabled: true, category } });
     if (!rule) return;
     const config = rule.config && typeof rule.config === "object" && !Array.isArray(rule.config) ? rule.config as Record<string, unknown> : {};
