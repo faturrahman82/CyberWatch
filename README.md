@@ -2,7 +2,7 @@
 
 **CyberWatch** adalah aplikasi web untuk membantu operator laboratorium pusat data memantau aset, telemetry host, event keamanan, alert, insiden, dan kesiapan pemulihan. Produk ini terdiri dari frontend React, REST API Express, agent host Python, dan worker untuk pekerjaan latar.
 
-> **Status:** aplikasi telah dijalankan dan diverifikasi pada lingkungan lab lokal. Vercel dipilih sebagai target deployment berikutnya; deployment cloud belum dilakukan.
+> **Status:** aplikasi berjalan di lab lokal dan frontend/API telah dideploy ke Vercel. Health check API produksi terverifikasi pada 3 Desember 2026. Login operator, MFA admin, worker restore produksi, serta telemetry HMPS dan Proxmox belum diverifikasi sebagai satu alur operasional.
 
 ## Fitur
 
@@ -200,7 +200,7 @@ Di **Monitoring Infrastruktur → Server HMPS dan Proxmox**, pilih **Daftarkan s
 
 Aiven MySQL 8.4.11 menjadi database remote. Koneksi produksi wajib memakai TLS dan CA Aiven. Backend membaca CA dari `DATABASE_SSL_CA_BASE64` di Vercel, sedangkan migrasi manual lokal menggunakan `STAGING_DATABASE_URL` dan `STAGING_DATABASE_SSL_CA_PATH`. Simpan semua nilai rahasia di environment Vercel atau file lokal yang diabaikan Git.
 
-Impor repository yang sama sebagai dua project Vercel dengan root directory `backend` dan `frontend`. Project backend menjalankan Express sebagai Function dan `Dockerfile.worker` sebagai Daemon untuk job backup, verifikasi, uji pemulihan, dan pembersihan telemetry. Project frontend meneruskan `/api/*` ke domain project backend agar sesi tetap satu origin. Backend membutuhkan `DATABASE_URL`, `DATABASE_SSL_CA_BASE64`, `SESSION_SECRET`, `SESSION_SECURE=true`, `FRONTEND_ORIGIN`, `PROXMOX_BASE_URL`, `PROXMOX_ALLOWED_HOSTS`, `PROXMOX_API_TOKEN`, `BACKUP_STORAGE_DRIVER=blob`, `BACKUP_SOURCE_DATABASE`, `BACKUP_SOURCE_CONFIG_KEY`, `RECOVERY_DATABASE`, serta token Blob privat dari integrasi Vercel Storage. Isi HMON hanya jika endpoint dan kuncinya tersedia.
+Repository terhubung ke dua project Vercel, `cyberwatch-api` dan `cyberwatch-web`, dengan deployment dari branch `main`. Backend menjalankan Express sebagai Function dan `Dockerfile.worker` sebagai Daemon untuk job backup, verifikasi, uji pemulihan, serta pembersihan telemetry. Frontend meneruskan `/api/*` ke domain backend agar sesi tetap satu origin. Backend membutuhkan `DATABASE_URL`, `DATABASE_SSL_CA_BASE64`, `SESSION_SECRET`, `SESSION_SECURE=true`, `FRONTEND_ORIGIN`, `PROXMOX_BASE_URL`, `PROXMOX_ALLOWED_HOSTS`, `PROXMOX_API_TOKEN`, `BACKUP_STORAGE_DRIVER=blob`, `BACKUP_SOURCE_DATABASE`, `BACKUP_SOURCE_CONFIG_KEY`, `RECOVERY_DATABASE`, serta token Blob privat dari integrasi Vercel Storage. Nilai rahasia dikelola melalui environment target dan tidak dicatat di dokumentasi.
 
 Backup privat disimpan di Vercel Blob; file sementara worker dihapus setelah dipakai. Pastikan target database pemulihan terpisah dan diizinkan sebelum menjalankan uji restore. Worker menghapus raw telemetry (`server_metrics`, `agent_heartbeats`, `service_checks`) yang diterima lebih dari 2 jam sebelumnya; security events, alerts, incidents, audit logs, dan backup records tetap mengikuti retensinya sendiri.
 
@@ -233,7 +233,7 @@ Tes backend/browser memakai database khusus `bgcw_test`. Pastikan `TEST_DATABASE
 
 Deployment dilakukan dari branch `main`. Periksa domain frontend/backend, migrasi database, login admin pertama, monitoring, worker, dan Blob setelah setiap project terbit. Vercel Daemons berjalan terpisah dari request HTTP, sedangkan collector host lokal tetap dijalankan dari komputer yang dipantau. Lihat [dokumentasi Vercel Daemons](https://vercel.com/docs/daemons) untuk status beta dan batas platform.
 
-Status setup: project backend `cyberwatch-api` sudah dibuat di Vercel dan Blob privat wilayah Singapura sudah disiapkan. Aiven `defaultdb` sudah dimigrasi serta di-seed; saat ini database itu dipakai untuk layanan cloud dan belum dipisah menjadi instance produksi khusus. Project frontend, domain API aktif, database pemulihan `bgcw_recovery`, dan akun admin produksi masih perlu diselesaikan sebelum verifikasi deployment end-to-end.
+Status rilis: kedua project Vercel aktif, migrasi produksi diterapkan otomatis sebelum deployment, dan health check API mengonfirmasi database terhubung. Verifikasi login, MFA admin, worker dan database pemulihan, serta data live dari HMPS dan Proxmox masih menjadi syarat sebelum menyatakan sistem siap untuk operasi internet.
 
 ## Lisensi
 
