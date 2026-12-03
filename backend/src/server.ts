@@ -30,13 +30,14 @@ const unsafe = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const staleSeconds = Number(process.env.AGENT_STALE_SECONDS ?? 90);
 const sessionCookieName = process.env.SESSION_SECURE === "true" ? "__Host-cyberwatch.sid" : "cyberwatch.sid";
 const limiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 180, standardHeaders: "draft-8", legacyHeaders: false });
-const labDashboardLimiter = rateLimit({
+const dashboardReadLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 900,
+  limit: 1200,
   standardHeaders: "draft-8",
   legacyHeaders: false,
   keyGenerator: (req) => req.session.userId!,
 });
+const dashboardReads = new Set(["/api/v1/overview", "/api/v1/monitoring/traffic", "/api/v1/monitoring/websites", "/api/v1/monitoring", "/api/v1/integrations/monitoring"]);
 const pathParam = (req: Request, name: string) => {
   const value = req.params[name];
   return Array.isArray(value) ? value[0] ?? "" : value ?? "";
@@ -74,8 +75,8 @@ app.use(session({
 }));
 app.use((req, res, next) => {
   if (req.path.startsWith("/api/v1/ingest/")) return next();
-  if (process.env.NODE_ENV === "development" && req.method === "GET" && req.session.userId) {
-    return labDashboardLimiter(req, res, next);
+  if (req.method === "GET" && req.session.userId && (process.env.NODE_ENV === "development" || dashboardReads.has(req.path))) {
+    return dashboardReadLimiter(req, res, next);
   }
   return limiter(req, res, next);
 });

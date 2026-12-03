@@ -326,3 +326,17 @@ a { color: inherit; text-decoration: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+.traffic-overview-chart { height: clamp(240px, 32vw, 360px); min-width: 0; }
+.dashboard-source-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.dashboard-source-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.dashboard-source-header h3 { margin: 0; font-size: 15px; font-weight: 650; }
+.dashboard-source-header a:hover, .dashboard-source-list a:hover { color: #f27d94; text-decoration: underline; }
+.dashboard-source-detail { margin: 8px 0 0; color: var(--secondary); font-size: 12px; overflow-wrap: anywhere; }
+.dashboard-source-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 12px 0; }
+.dashboard-source-metrics dt { color: var(--secondary); font-size: 12px; }
+.dashboard-source-metrics dd { margin: 3px 0; font-size: 18px; font-variant-numeric: tabular-nums; }
+.dashboard-source-list { display: grid; gap: 6px; margin: 8px 0; padding: 8px 0 0; border-top: 1px solid var(--line); list-style: none; font-size: 12px; }
+.dashboard-source-list li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; overflow-wrap: anywhere; }
+@media (max-width: 900px) { .dashboard-source-grid { grid-template-columns: 1fr; } }
+.monitor-group-heading { margin: 10px 8px 2px; padding: 8px 0; border-bottom: 1px solid var(--line); color: var(--text); font-size: 12px; font-weight: 600; }
+.monitor-group-heading small { margin-left: 4px; color: #a8a2aa; font-weight: 400; }

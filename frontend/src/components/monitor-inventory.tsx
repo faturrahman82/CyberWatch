@@ -1,8 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
-import { Activity, ChevronDown, Clock3, Monitor, Server } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Activity, ChevronDown, Clock3, Globe, Monitor, Server } from 'lucide-react'
+import { Link, useLocation } from 'react-router-dom'
 import type { PageRecord } from '../app/model'
-import { dateTime, fmt, LIVE_REFRESH_MS, percent, read, titleCase } from '../app/model'
+import { dateTime, fmt, LIVE_REFRESH_MS, percent, read, titleCase, TRAFFIC_DASHBOARD_REFRESH_MS } from '../app/model'
 import { DataTable, Panel, PageState, Status } from './shared'
 import { useWebsiteTraffic } from './website-traffic'
 
@@ -33,9 +33,12 @@ function getInventoryRows(assets: PageRecord[], snapshot: PageRecord | undefined
   const rows: InventoryRow[] = assets.map((asset) => ({
     id: `asset:${fmt(asset.id)}`,
     name: fmt(asset.name),
-    source: 'Agent CyberWatch',
+    source: asset.external_monitor_key && !asset.agent_seen_at
+      ? (String(asset.external_monitor_key).startsWith('proxmox:') ? 'Proxmox' : 'HMPS')
+      : 'Agent CyberWatch',
     type: titleCase(asset.type),
-    status: fmt(asset.agent_status, 'unknown'),
+    status: asset.external_monitor_key && !asset.agent_seen_at ? 'unavailable' : fmt(asset.agent_status, 'unknown'),
+    statusLabel: asset.external_monitor_key && !asset.agent_seen_at ? 'Sampel integrasi belum ada' : undefined,
     cpu: percent(asset.cpu_pct),
     memory: percent(asset.ram_pct),
     disk: percent(asset.disk_pct),
@@ -77,12 +80,12 @@ function getInventoryRows(assets: PageRecord[], snapshot: PageRecord | undefined
       name: fmt(resource.name, fmt(resource.id, 'Resource Proxmox')),
       source: 'Proxmox',
       type: ({ node: 'Node', lxc: 'Container LXC', qemu: 'Mesin virtual', storage: 'Penyimpanan', pool: 'Pool', openvz: 'Container OpenVZ' } as Record<string, string>)[String(resource.type)] ?? titleCase(resource.type),
-      status: ['offline', 'stale'].includes(String(proxmox?.state)) ? String(proxmox?.state) : status,
-      statusLabel: ['offline', 'stale'].includes(String(proxmox?.state)) ? undefined : statusLabel,
+      status: asRecord(proxmox?.endpoints)?.cluster !== 'online' ? 'stale' : ['offline', 'stale'].includes(String(proxmox?.state)) ? String(proxmox?.state) : status,
+      statusLabel: asRecord(proxmox?.endpoints)?.cluster !== 'online' || ['offline', 'stale'].includes(String(proxmox?.state)) ? undefined : statusLabel,
       cpu: percent(resource.cpuPercent),
       memory: ratio(resource.memoryBytes, resource.memoryTotalBytes),
       disk: ratio(resource.diskBytes, resource.diskTotalBytes),
-      sampledAt: proxmox?.lastSuccessAt,
+      sampledAt: pveData?.resourceSampledAt ?? proxmox?.lastSuccessAt,
     })
   }
 
@@ -97,19 +100,19 @@ function getInventoryRows(assets: PageRecord[], snapshot: PageRecord | undefined
   return rows
 }
 
-export function useMonitorInventory(environmentId: string, source: string) {
-  const websites = useWebsiteTraffic(environmentId)
+export function useMonitorInventory(environmentId: string, source: string, interval = LIVE_REFRESH_MS) {
+  const websites = useWebsiteTraffic(environmentId, interval)
   const assets = useQuery<PageRecord[]>({
     queryKey: ['monitoring', environmentId],
     queryFn: () => read(`/api/v1/monitoring?environment_id=${environmentId}`),
     enabled: Boolean(environmentId),
-    refetchInterval: LIVE_REFRESH_MS,
+    refetchInterval: interval,
   })
   const external = useQuery<PageRecord>({
     queryKey: ['external-monitoring'],
     queryFn: () => read('/api/v1/integrations/monitoring'),
     enabled: source === 'live',
-    refetchInterval: LIVE_REFRESH_MS,
+    refetchInterval: interval,
   })
   const rows = getInventoryRows(assets.data ?? [], source === 'live' ? external.data : undefined)
   for (const website of websites.data ?? []) {
@@ -142,7 +145,7 @@ export function useMonitorInventory(environmentId: string, source: string) {
   const stateLabel = (state: string) => ({ online: 'aktif', partial: 'sebagian', stale: 'terlambat', offline: 'offline', not_configured: 'belum dikonfigurasi', connecting: 'menghubungkan' } as Record<string, string>)[state] ?? 'belum diketahui'
   const integrationDetails = `HMPS ${stateLabel(hmpsState)} · Proxmox ${stateLabel(proxmoxState)}`
   return {
-    assets, external, rows: visibleRows, resourceCount: resourceRows.length,
+    assets, external, websites, rows: visibleRows, resourceCount: resourceRows.length,
     websiteCount: rows.filter((row) => row.source === 'Log Apache').length,
     serviceCount: rows.filter((row) => row.source === 'Probe layanan').length,
     agentAssetCount: resourceRows.filter((row) => row.source === 'Agent CyberWatch').length,
@@ -167,20 +170,38 @@ export function MonitorInventoryPanel({ environmentId, source }: { environmentId
 }
 
 export function MonitorInventoryMenu({ environmentId, source }: { environmentId: string; source: string }) {
-  const { rows, loading, error } = useMonitorInventory(environmentId, source)
+  const { pathname } = useLocation()
+  const interval = pathname === '/dashboard' ? TRAFFIC_DASHBOARD_REFRESH_MS : LIVE_REFRESH_MS
+  const { rows, loading, error } = useMonitorInventory(environmentId, source, interval)
+  const groups = [
+    { label: 'Server dan infrastruktur', icon: Server, rows: rows.filter((row) => row.source !== 'Probe layanan' && row.source !== 'Log Apache') },
+    { label: 'Layanan', icon: Activity, rows: rows.filter((row) => row.source === 'Probe layanan') },
+    { label: 'Website', icon: Globe, rows: rows.filter((row) => row.source === 'Log Apache') },
+  ]
 
   return <details className="monitor-menu">
     <summary aria-label={`Semua monitor, ${rows.length} sumber daya`}><Monitor size={16} /><span className="monitor-menu-label">Monitor</span><b>{loading ? '…' : rows.length}</b><ChevronDown size={13} /></summary>
     <div className="monitor-popover">
-      <div className="monitor-popover-heading"><div><strong>Semua monitor</strong><small>{source === 'demo' ? 'Demo · Data ilustratif' : 'Diperbarui setiap 15 detik'}</small></div><span className="monitor-live-mark"><i />{source === 'live' ? 'LIVE' : 'DEMO'}</span></div>
+      <div className="monitor-popover-heading"><div><strong>Semua monitor</strong><small>{source === 'demo' ? 'Demo · Data ilustratif' : 'Cek data tiap ' + interval / 1000 + ' detik'}</small></div><span className="monitor-live-mark"><i />{source === 'live' ? 'LIVE' : 'DEMO'}</span></div>
       {loading || (error && !rows.length) ? <PageState loading={loading} error={error} /> : rows.length ? <>
         {error && <p className="monitor-source-warning">Sebagian sumber monitor belum berhasil dimuat.</p>}
         <div className="monitor-popover-list">
-        {rows.map((row) => <div className="monitor-popover-row" key={row.id}>
-          <span className="monitor-popover-icon">{row.source === 'Agent CyberWatch' ? <Server size={15} /> : <Activity size={15} />}</span>
-          <span className="monitor-popover-main">{row.href ? <Link to={row.href} onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}>{row.name}</Link> : <b>{row.name}</b>}<small>{row.source} · {row.type}</small><small className="monitor-popover-metrics">{row.traffic ?? ['CPU ' + row.cpu, 'Memori ' + row.memory, 'Disk ' + row.disk].join(' · ')}</small></span>
-          <span className="monitor-popover-state"><Status value={row.status} label={row.statusLabel} /><small><Clock3 size={11} />{dateTime(row.sampledAt)}</small></span>
-        </div>)}
+        {groups.filter((group) => group.rows.length).map(({ label, icon: Icon, rows: groupRows }) => <section key={label}>
+          <h3 className="monitor-group-heading">{label} <small>{groupRows.length}</small></h3>
+          {groupRows.map((row) => {
+            const metrics = row.traffic ?? [['CPU', row.cpu], ['Memori', row.memory], ['Disk', row.disk]]
+              .filter(([, value]) => value !== 'N/A').map((pair) => pair.join(' ')).join(' · ')
+            return <div className="monitor-popover-row" key={row.id}>
+              <span className="monitor-popover-icon"><Icon size={15} /></span>
+              <span className="monitor-popover-main">{row.href ? <Link to={row.href} onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}>{row.name}</Link> : <b>{row.name}</b>}
+                <small>{row.source} · {row.type}</small>{metrics && <small className="monitor-popover-metrics">{metrics}</small>}
+              </span>
+              <span className="monitor-popover-state"><Status value={row.status} label={row.statusLabel} />
+                {row.sampledAt ? <small><Clock3 size={11} />{dateTime(row.sampledAt)}</small> : null}
+              </span>
+            </div>
+          })}
+        </section>)}
         </div>
       </> : <PageState empty>Belum ada monitor pada lingkungan ini.</PageState>}
       <div className="monitor-popover-footer"><Link to="/monitoring" onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}>Monitoring lengkap</Link><Link to="/assets" onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}>Inventaris aset</Link></div>

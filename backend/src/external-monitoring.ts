@@ -275,7 +275,13 @@ async function pollProxmox() {
   snapshot.proxmox.endpoints = Object.fromEntries(entries.map(([key, , state]) => [key, state]));
   snapshot.proxmox.errorCode = entries.find(([, value]) => value === null)?.[2] ?? null;
   if (succeeded) {
-    snapshot.proxmox.data = normalizePve(Object.fromEntries(entries.flatMap(([key, value]) => value === null ? [] : [[key, value]])));
+    const normalized = normalizePve(Object.fromEntries(entries.flatMap(([key, value]) => value === null ? [] : [[key, value]])));
+    const clusterReceived = entries.some(([key, value]) => key === "cluster" && Array.isArray(pveData(value)));
+    snapshot.proxmox.data = {
+      ...normalized,
+      resources: clusterReceived ? normalized.resources : snapshot.proxmox.data?.resources ?? [],
+      resourceSampledAt: clusterReceived ? checkedAt : snapshot.proxmox.data?.resourceSampledAt ?? null,
+    };
     const normalizedNode = record(snapshot.proxmox.data.node);
     const normalizedThermal = record(snapshot.proxmox.data.thermal);
     const memoryUsed = finite(normalizedNode?.memoryUsedBytes);
@@ -322,6 +328,7 @@ export function getExternalMonitoredServers() {
     });
   }
   const resources = proxmox.data?.resources;
+  const resourceSampledAt = safeText(proxmox.data?.resourceSampledAt, 64);
   for (const raw of Array.isArray(resources) ? resources : []) {
     const resource = record(raw);
     const id = resource?.id;
@@ -333,8 +340,8 @@ export function getExternalMonitoredServers() {
       key: "proxmox:" + id,
       name: "Proxmox · " + (safeText(resource?.name, 90) ?? id) + " (" + id + ")",
       kind, source: "Proxmox",
-      status: proxmox.state === "stale" || proxmox.state === "offline" ? proxmox.state : safeText(resource?.status, 32) ?? "unknown",
-      sampledAt: proxmox.lastSuccessAt,
+      status: proxmox.state === "stale" || proxmox.state === "offline" ? proxmox.state : proxmox.endpoints.cluster !== "online" ? "stale" : safeText(resource?.status, 32) ?? "unknown",
+      sampledAt: resourceSampledAt,
       cpuPercent: finite(resource?.cpuPercent),
       memoryPercent,
       diskPercent: usagePercent(resource?.diskBytes, resource?.diskTotalBytes),
@@ -351,8 +358,9 @@ function usagePercent(used: unknown, capacity: unknown) {
   return bytesUsed !== null && bytesTotal !== null && bytesTotal > 0 ? bytesUsed / bytesTotal * 100 : null;
 }
 
-export async function refreshExternalMonitoring() {
+export async function refreshExternalMonitoring(ifDue = false) {
   if (activePoll) return activePoll;
+  if (ifDue && snapshot.sampledAt && Date.now() - Date.parse(snapshot.sampledAt) < POLL_INTERVAL_MS) return;
   activePoll = (async () => {
     snapshot.sampledAt = new Date().toISOString();
     await Promise.allSettled([pollHmps(), pollProxmox()]);
@@ -366,7 +374,7 @@ export async function refreshExternalMonitoring() {
 
 export function startExternalMonitoring() {
   void refreshExternalMonitoring();
-  const timer = setInterval(() => { void refreshExternalMonitoring(); }, POLL_INTERVAL_MS);
+  const timer = setInterval(() => { void refreshExternalMonitoring(true); }, POLL_INTERVAL_MS);
   timer.unref();
   return () => clearInterval(timer);
 }

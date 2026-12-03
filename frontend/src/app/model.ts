@@ -5,9 +5,10 @@ export type Environment = { id: string; publicId: string; name: string; source: 
 export type User = { id: string; publicId: string; name: string; email: string; role: string; environments: Environment[] }
 export type PageRecord = Record<string, unknown>
 export const LIVE_REFRESH_MS = 15_000
+export const TRAFFIC_DASHBOARD_REFRESH_MS = 5_000
 
 export const pages = [
-  { id: 'overview', number: '02', title: 'Ringkasan', icon: LayoutDashboard },
+  { id: 'dashboard', number: '02', title: 'Dashboard', icon: LayoutDashboard },
   { id: 'monitoring', number: '03', title: 'Monitoring Infrastruktur', icon: Activity },
   { id: 'assets', number: '04', title: 'Daftar Aset', icon: Server },
   { id: 'security', number: '05', title: 'Monitoring Keamanan', icon: Shield },
@@ -24,7 +25,7 @@ export const pages = [
 ]
 
 export const pageInfo: Record<string, { title: string; description: string }> = {
-  overview: { title: 'Ringkasan', description: 'Kondisi operasional dari pengukuran dan konfigurasi lab.' },
+  dashboard: { title: 'Dashboard', description: 'Trafik web per menit dan kondisi operasional lingkungan yang dipilih.' },
   monitoring: { title: 'Monitoring Infrastruktur', description: 'Heartbeat agent, penggunaan host, dan pemeriksaan layanan.' },
   assets: { title: 'Daftar Aset + Detail Server', description: 'Inventaris host, enrollment agent, dan riwayat pengukuran.' },
   security: { title: 'Monitoring Keamanan', description: 'Event keamanan yang diterima dari sumber lab.' },

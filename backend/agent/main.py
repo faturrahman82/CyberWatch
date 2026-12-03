@@ -260,9 +260,14 @@ def run() -> None:
         send(config, "metrics", metrics_sample())
         for key in config["probes"]:
             send(config, "service-checks", check_service(key))
+        apache_available = True
         for key, port in config.get("tcp_probes", {}).items():
-            send(config, "service-checks", check_service(key, ("127.0.0.1", port)))
-        send_traffic_windows(config)
+            result = check_service(key, ("127.0.0.1", port))
+            send(config, "service-checks", result)
+            if key == "tcp_apache":
+                apache_available = result["result"] == "online"
+        if apache_available:
+            send_traffic_windows(config)
         time.sleep(config["interval_seconds"])
 
 

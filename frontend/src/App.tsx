@@ -9,7 +9,7 @@ import { FullState } from './components/shared'
 import { MonitorInventoryMenu } from './components/monitor-inventory'
 import { PageEnvironmentContext } from './app/environment'
 
-const OverviewPage = lazy(() => import('./pages/operations').then((module) => ({ default: module.OverviewPage })))
+const DashboardPage = lazy(() => import('./pages/operations').then((module) => ({ default: module.DashboardPage })))
 const MonitoringPage = lazy(() => import('./pages/operations').then((module) => ({ default: module.MonitoringPage })))
 const AssetsPage = lazy(() => import('./pages/operations').then((module) => ({ default: module.AssetsPage })))
 const SecurityPage = lazy(() => import('./pages/security').then((module) => ({ default: module.SecurityPage })))
@@ -35,7 +35,7 @@ function AppRouter() {
   const location = useLocation()
   const navigate = useNavigate()
   const session = useQuery<User>({ queryKey: ['session'], queryFn: () => read('/api/v1/me'), retry: false })
-  const signIn = (user: User) => { queryClient.setQueryData(['session'], user); navigate('/overview', { replace: true }) }
+  const signIn = (user: User) => { queryClient.setQueryData(['session'], user); navigate('/dashboard', { replace: true }) }
 
   if (location.pathname === '/login') return <Login onSuccess={signIn} />
   if (session.isPending) return <FullState title="Menghubungkan ke CyberWatch" description="Memeriksa sesi dan API lab." />
@@ -49,8 +49,9 @@ function AppRouter() {
 
   return <AppShell user={session.data} signOut={signOut}>
     <Suspense fallback={<FullState title="Memuat halaman" description="Menyiapkan tampilan dan data yang diminta." />}><Routes>
-      <Route path="/" element={<Navigate to="/overview" replace />} />
-      <Route path="/overview" element={<OverviewPage />} />
+      <Route path="/" element={<Navigate to="/dashboard" replace />} />
+      <Route path="/dashboard" element={<DashboardPage />} />
+      <Route path="/overview" element={<Navigate to="/dashboard" replace />} />
       <Route path="/profile" element={<ProfilePage user={session.data} />} />
       <Route path="/monitoring" element={<MonitoringPage user={session.data} />} />
       <Route path="/assets" element={<AssetsPage user={session.data} />} />
@@ -111,13 +112,14 @@ function AppShell({ user, signOut, children }: { user: User; signOut: () => void
   const location = useLocation()
   const [environmentId, setEnvironmentId] = useState(() => user.environments.find((environment) => environment.source === 'live')?.publicId ?? user.environments[0]?.publicId ?? '')
   const [today] = useState(() => new Date())
-  const activePage = location.pathname.split('/')[1] || 'overview'
+  const pathPage = location.pathname.split('/')[1]
+  const activePage = !pathPage || pathPage === 'overview' ? 'dashboard' : pathPage
   const routePage = activePage === 'incidents' && location.pathname.split('/').filter(Boolean).length > 1 ? 'incident-detail' : activePage
   const selected = user.environments.find((environment) => environment.publicId === environmentId)
   const activeMeta = pageInfo[routePage] ?? pageInfo.incidents
   return <div className="app-shell">
     <aside className="sidebar">
-      <Link className="sidebar-brand" to="/overview" aria-label="CyberWatch beranda"><span className="sidebar-mark"><Shield size={20} /><span>BG</span></span><span className="sidebar-brand-text"><b>BHUMI GARUDA</b><small>CyberWatch</small></span></Link>
+      <Link className="sidebar-brand" to="/dashboard" aria-label="CyberWatch beranda"><span className="sidebar-mark"><Shield size={20} /><span>BG</span></span><span className="sidebar-brand-text"><b>BHUMI GARUDA</b><small>CyberWatch</small></span></Link>
       <div className="rail-caption">RUANG KERJA</div>
       <nav className="main-nav" aria-label="Navigasi utama">
         {pages.map((page) => {
@@ -145,6 +147,6 @@ function AppShell({ user, signOut, children }: { user: User; signOut: () => void
   </div>
 }
 
-function NotFound() { return <FullState title="Halaman tidak ditemukan" description="Alamat yang dibuka tidak terdaftar." action={<Link className="button button-primary" to="/overview"><ArrowLeft size={15} /> Kembali ke ringkasan</Link>} /> }
+function NotFound() { return <FullState title="Halaman tidak ditemukan" description="Alamat yang dibuka tidak terdaftar." action={<Link className="button button-primary" to="/dashboard"><ArrowLeft size={15} /> Kembali ke dashboard</Link>} /> }
 
 export default App

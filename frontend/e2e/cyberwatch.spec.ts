@@ -17,8 +17,8 @@ test('login, 16 layar, dan detail aset serta insiden', async ({ page }) => {
   await page.getByLabel('Email').fill(email)
   await page.getByLabel('Kata sandi').fill(password)
   await page.getByRole('button', { name: 'Masuk' }).click()
-  await expect(page).toHaveURL(/\/overview$/)
-  await expect(page.getByRole('heading', { name: 'Ringkasan', exact: true })).toBeVisible()
+  await expect(page).toHaveURL(/\/dashboard$/)
+  await expect(page.getByRole('heading', { name: 'Dashboard', exact: true })).toBeVisible()
   await expect(page.locator('.nav-link small')).toHaveCount(0)
   await expect(page.getByText('Data HMPS dan Proxmox tidak dicampur ke lingkungan Demo · Data ilustratif.', { exact: true })).toBeVisible()
   await expect(page.locator('.panel').first()).toHaveCSS('animation-name', 'card-enter')
@@ -119,7 +119,7 @@ test('login, 16 layar, dan detail aset serta insiden', async ({ page }) => {
   // A 640 CSS-pixel layout viewport approximates desktop content at 200% zoom.
   await page.setViewportSize({ width: 640, height: 900 })
   const zoomRoutes = [
-    { path: '/overview', title: 'Ringkasan' },
+    { path: '/dashboard', title: 'Dashboard' },
     ...screens.map(({ path, title }) => ({ path, title })),
     { path: incidentDetailPath, title: 'Detail Insiden' },
   ]
@@ -130,18 +130,18 @@ test('login, 16 layar, dan detail aset serta insiden', async ({ page }) => {
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1)
     expect(overflow, `layout setara zoom 200% tidak boleh meluber pada ${screen.path}`).toBe(false)
   }
-  const overviewResponseTimes: number[] = []
-  const recordOverviewResponse = (response: import('@playwright/test').Response) => {
-    if (new URL(response.url()).pathname === '/api/v1/overview') overviewResponseTimes.push(Date.now())
+  const dashboardResponseTimes: number[] = []
+  const recordDashboardResponse = (response: import('@playwright/test').Response) => {
+    if (new URL(response.url()).pathname === '/api/v1/monitoring/traffic') dashboardResponseTimes.push(Date.now())
   }
-  page.on('response', recordOverviewResponse)
-  await page.goto('/overview')
-  await expect(page.getByRole('heading', { level: 1, name: 'Ringkasan', exact: true })).toBeVisible()
-  await expect.poll(() => overviewResponseTimes.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(2)
-  const refreshIntervalMs = overviewResponseTimes[1]! - overviewResponseTimes[0]!
-  expect(refreshIntervalMs, 'grafik harus mengambil data ulang sekitar tiap 15 detik').toBeGreaterThanOrEqual(13_000)
-  expect(refreshIntervalMs, 'grafik tidak boleh berhenti memperbarui data').toBeLessThan(20_000)
-  page.off('response', recordOverviewResponse)
+  page.on('response', recordDashboardResponse)
+  await page.goto('/dashboard')
+  await expect(page.getByRole('heading', { level: 1, name: 'Dashboard', exact: true })).toBeVisible()
+  await expect.poll(() => dashboardResponseTimes.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(2)
+  const refreshIntervalMs = dashboardResponseTimes[1]! - dashboardResponseTimes[0]!
+  expect(refreshIntervalMs, 'grafik harus mengambil data ulang sekitar tiap 5 detik').toBeGreaterThanOrEqual(4_000)
+  expect(refreshIntervalMs, 'grafik tidak boleh berhenti memperbarui data').toBeLessThan(10_000)
+  page.off('response', recordDashboardResponse)
   await page.screenshot({ path: resolve(evidenceDir, '20-ringkasan-zoom-200.png'), fullPage: true })
 
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1)
@@ -160,11 +160,11 @@ test('keyboard dan reflow sampai 320 CSS px', async ({ page }) => {
   await page.getByLabel('Email').fill(email)
   await page.getByLabel('Kata sandi').fill(password)
   await page.getByRole('button', { name: 'Masuk' }).click()
-  await expect(page).toHaveURL(/\/overview$/)
+  await expect(page).toHaveURL(/\/dashboard$/)
 
   for (const viewport of [{ width: 1280, height: 720 }, { width: 768, height: 1024 }, { width: 640, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 720 }]) {
     await page.setViewportSize(viewport)
-    await expect(page.getByRole('heading', { level: 1, name: 'Ringkasan' })).toBeVisible()
+    await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible()
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1)
     expect(overflow, `halaman tidak boleh meluber pada ${viewport.width}px`).toBe(false)
     if (viewport.width <= 620) {

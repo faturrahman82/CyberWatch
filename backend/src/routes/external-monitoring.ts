@@ -7,7 +7,7 @@ import { getExternalMonitoredServers, getExternalMonitoringSnapshot, refreshExte
 
 export function registerExternalMonitoringRoutes(app: Express, context: ApiRouteContext) {
   app.get("/api/v1/integrations/monitoring", context.auth, async (_req, res) => {
-    await refreshExternalMonitoring();
+    await refreshExternalMonitoring(true);
     context.data(res, { ...getExternalMonitoringSnapshot(), servers: getExternalMonitoredServers() });
   });
 

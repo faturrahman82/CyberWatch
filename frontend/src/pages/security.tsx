@@ -29,13 +29,15 @@ function SecuritySourcesPanel({ sources, loading, error }: { sources: PageRecord
         <Status value={apache?.status} label={apache?.status === 'waiting' ? 'Menunggu log Apache' : undefined} />
         <p>{fmt(apache?.asset, 'Aset belum mengirim data')} · terakhir diterima {dateTime(apache?.last_seen_at)}</p>
         <p>{fmt(apache?.requests_last_hour, '0')} request dan {fmt(apache?.errors_5xx_last_hour, '0')} error 5xx dalam satu jam.</p>
+        <p>HMPS dan Proxmox belum mengirim access log website ke CyberWatch; trafiknya belum tampil di tabel.</p>
       </div>}
     </Panel>
-    <Panel title="Sumber autentikasi" subtitle="Percobaan login gagal dan berhasil yang dicatat API CyberWatch.">
+    <Panel title="Sumber autentikasi" subtitle="Login yang dicatat oleh endpoint autentikasi CyberWatch.">
       {loading || error ? <PageState loading={loading} error={error} /> : <div className="source-summary">
-        <Status value={login?.status} label={login?.status === 'connected' ? 'Terhubung ke aplikasi' : undefined} />
+        <Status value={login?.status} label={login?.status === 'connected' ? 'API CyberWatch aktif' : undefined} />
         <p>Event terakhir {dateTime(login?.last_event_at)}.</p>
         <p>{fmt(login?.failed_last_hour, '0')} login gagal dan {fmt(login?.succeeded_last_hour, '0')} berhasil dalam satu jam.</p>
+        <p>Login website dan SSH di HMPS atau Proxmox belum tercakup; sumber log autentikasinya belum dihubungkan.</p>
       </div>}
     </Panel>
   </div>

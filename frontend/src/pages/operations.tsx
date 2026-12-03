@@ -1,61 +1,103 @@
-import type * as React from 'react'
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { Activity, ArrowDownToLine, ArrowRight, Bell, Copy, Database, Plus, RefreshCw, Server, Shield, ShieldAlert, XCircle } from 'lucide-react'
+import { Activity, Bell, Copy, Plus, RefreshCw, Server, ShieldAlert, XCircle } from 'lucide-react'
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { type ApiEnvelope } from '../lib/api'
 import type { User, PageRecord } from '../app/model'
-import { read, readEnvelope, write, fmt, dateTime, percent, titleCase, getErrorMessage, LIVE_REFRESH_MS } from '../app/model'
+import { read, readEnvelope, write, fmt, dateTime, percent, titleCase, getErrorMessage, LIVE_REFRESH_MS, TRAFFIC_DASHBOARD_REFRESH_MS } from '../app/model'
 import { useEnvironment } from '../app/environment'
 import { useRefresh } from '../app/hooks'
 import { PageHeading, Panel, PageState, Status, Kpi, DataTable, PageControls, Field, DetailItem } from '../components/shared'
-import { MonitorInventoryPanel, useMonitorInventory } from '../components/monitor-inventory'
+import { DashboardSources } from '../components/dashboard-sources'
+import { useMonitorInventory } from '../components/monitor-inventory'
 
 import { WebsiteTrafficPanel } from '../components/website-traffic'
 
 import { ExternalServerMonitor, useExternalServers } from '../components/external-server-monitor'
 
-export function OverviewPage() {
-  const { environmentId, environmentName, source } = useEnvironment()
-  const query = useQuery<PageRecord>({ queryKey: ['overview', environmentId], queryFn: () => read(`/api/v1/overview?environment_id=${environmentId}`), refetchInterval: LIVE_REFRESH_MS, enabled: Boolean(environmentId) })
-  const monitors = useMonitorInventory(environmentId, source)
-  const snapshot = query.data
-  const chart = Array.isArray(snapshot?.metrics) ? snapshot.metrics as PageRecord[] : []
-  const pointCount = chart.filter((point) => Number(point.samples) > 0).length
-  const latestUpdate = [snapshot?.last_updated_at, monitors.latestSampleAt].filter((value): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))).sort((left, right) => Date.parse(right) - Date.parse(left))[0]
-  const monitorBreakdown = `${monitors.agentAssetCount} aset agent · ${monitors.hmpsCount} HMPS · ${monitors.proxmoxCount} Proxmox`
-  const hasAgents = Number(snapshot?.total_agents ?? 0) > 0
-  return <>
-    <PageHeading page="overview" hint={source === 'demo' ? 'Demo · sumber terpisah dari operasi lab.' : undefined}><button className="button button-subtle" onClick={() => void query.refetch()}><RefreshCw size={14} /> Perbarui</button></PageHeading>
-    <div className="source-note"><span className={`source-dot ${source === 'live' ? 'source-live' : 'source-demo'}`} />{source === 'live' ? `Data langsung · ${snapshot?.environment_name ?? environmentName}` : `Demo · ${environmentName} · Data ilustratif` }<span className="note-separator" />Pembaruan terakhir: {dateTime(latestUpdate)}</div>
-    <div className="kpi-grid kpi-grid-four">
-      <Kpi label="Sumber daya terpantau" value={monitors.loading ? '…' : monitors.resourceCount} detail={source === 'live' ? monitorBreakdown : 'Aset pada Demo · Data ilustratif'} icon={Server} />
-      <Kpi label="Integrasi merespons" value={source === 'live' ? monitors.external.isPending ? '…' : `${monitors.integrationOnlineCount} / 2` : '—'} detail={source === 'live' ? monitors.integrationDetails : 'Sumber live dipisahkan dari Demo'} icon={Activity} accent />
-      <Kpi label="Alert prioritas" value={fmt(snapshot?.critical_alerts, 'N/A')} detail="Alert CyberWatch · metrik eksternal tidak otomatis menjadi alert" icon={ShieldAlert} />
-      <Kpi label="Insiden terbuka" value={fmt(snapshot?.open_incidents, 'N/A')} detail="Insiden dari alur triage CyberWatch" icon={Bell} />
-    </div>
-    {query.isPending || query.error ? <div className="panel"><PageState loading={query.isPending} error={query.error} /></div> : <>
-      <WebsiteTrafficPanel key={environmentId} environmentId={environmentId} />
-    <div className="dashboard-grid">
-        <Panel className="chart-panel" title="Riwayat pemakaian agent" subtitle={`Rata-rata per 5 menit dari sampel agent internal · ${pointCount} bucket berisi data`} action={<span className="chart-window">12 jam terakhir</span>}>
-          {pointCount ? <div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><LineChart data={chart} margin={{ top: 10, right: 14, left: -16, bottom: 0 }}><CartesianGrid stroke="#272329" strokeDasharray="3 5" vertical={false} /><XAxis dataKey="at" tickFormatter={(value) => new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jakarta' }).format(new Date(value))} tick={{ fill: '#8d8790', fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={24} /><YAxis domain={[0, 100]} tick={{ fill: '#8d8790', fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={(value) => `${value}%`} /><Tooltip contentStyle={{ background: '#1b181c', border: '1px solid #3a343b', borderRadius: 9, color: '#f5f3f5' }} labelFormatter={(value) => dateTime(value)} formatter={(value, name) => [`${Number(value).toFixed(1)}%`, name]} /><Legend verticalAlign="top" align="right" height={34} iconType="circle" wrapperStyle={{ fontSize: 11, color: '#b7b1b9' }} /><Line type="monotone" dataKey="cpu" name="CPU" stroke="#8EBBFF" strokeWidth={2.1} dot={pointCount === 1 ? { r: 3 } : false} connectNulls={false} /><Line type="monotone" dataKey="memory" name="Memori" stroke="#C5A4FA" strokeWidth={2} dot={pointCount === 1 ? { r: 3 } : false} connectNulls={false} /><Line type="monotone" dataKey="disk" name="Disk" stroke="#F2C46F" strokeWidth={2} dot={pointCount === 1 ? { r: 3 } : false} connectNulls={false} /></LineChart></ResponsiveContainer></div> : <div className="chart-empty"><span className="empty-mark"><Activity size={18} /></span><b>{monitors.resourceCount ? 'Belum ada riwayat agent internal' : 'Belum ada sampel metrik'}</b><p>{monitors.resourceCount ? 'Sumber HMPS dan Proxmox tetap tampil di inventaris serta grafik masing-masing.' : 'Data riwayat muncul setelah agent host mengirim pengukuran nyata.'}</p><Link to={monitors.resourceCount ? '/monitoring' : '/assets'}>{monitors.resourceCount ? 'Lihat semua sumber monitor' : 'Lihat pendaftaran agent'} <ArrowRight size={14} /></Link></div>}
-        </Panel>
-        <Panel title="Cakupan agent internal" subtitle="Heartbeat CyberWatch · status HMPS dan Proxmox ditampilkan terpisah">
-          <div className="coverage-content"><div className="coverage-ring" style={{ '--coverage': `${hasAgents ? Number(snapshot?.coverage ?? 0) : 0}%` } as React.CSSProperties}><div><strong>{hasAgents ? `${fmt(snapshot?.coverage, '0')}%` : 'N/A'}</strong><small>{hasAgents ? 'cakupan' : 'belum ada agent'}</small></div></div><div className="coverage-legend"><span><i className="legend-dot legend-green" />Agent aktif<b>{fmt(snapshot?.online_agents, '0')}</b></span><span><i className="legend-dot legend-amber" />Terlambat<b>{fmt(snapshot?.stale_agents, '0')}</b></span><span><i className="legend-dot legend-red" />Offline<b>{fmt(snapshot?.offline_agents, '0')}</b></span><span><i className="legend-dot legend-gray" />Belum diketahui<b>{fmt(snapshot?.unknown_agents, '0')}</b></span></div></div>
-          <div className="panel-footnote">Agent dan layanan dinilai terpisah. Data kosong tidak dihitung sebagai sehat.</div>
-        </Panel>
-      </div>
-      <ExternalMonitoringPanel source={source} />
-      <MonitorInventoryPanel environmentId={environmentId} source={source} />
-      <Panel title="Ringkasan operasional" subtitle="Nilai dihitung dari record lab yang tersedia.">
-        <div className="summary-strip"><SummaryLink to="/monitoring" icon={<Activity size={17} />} label="Sumber monitor" value={`${monitors.resourceCount} sumber daya dipantau`} /><SummaryLink to="/security" icon={<Shield size={17} />} label="Event keamanan" value="Buka event terbaru" /><SummaryLink to="/backups" icon={<Database size={17} />} label="Cadangan lab" value="Periksa eksekusi terakhir" /><SummaryLink to="/reports" icon={<ArrowDownToLine size={17} />} label="Laporan" value="Atur rentang analisis" /></div>
-      </Panel>
-    </>}
-  </>
+type TrafficSnapshot = {
+  requests: number | null
+  errors: number | null
+  minutes: number
+  last_received_at: string | null
+  points: { at: string; requests: number | null; errors: number | null }[]
 }
 
-function SummaryLink({ to, icon, label, value }: { to: string; icon: ReactNode; label: string; value: string }) { return <Link to={to} className="summary-link"><span className="summary-icon">{icon}</span><span><small>{label}</small><b>{value}</b></span><ArrowRight size={15} /></Link> }
+const numberFormat = new Intl.NumberFormat('id-ID')
+const minuteFormat = new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit' })
+const secondFormat = new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
+export function DashboardPage() {
+  const { environmentId, environmentName, source } = useEnvironment()
+  const interval = TRAFFIC_DASHBOARD_REFRESH_MS
+  const common = { enabled: Boolean(environmentId), refetchInterval: interval, staleTime: interval }
+  const traffic = useQuery<TrafficSnapshot>({
+    ...common,
+    queryKey: ['traffic-dashboard', environmentId],
+    queryFn: () => read('/api/v1/monitoring/traffic?environment_id=' + encodeURIComponent(environmentId)),
+  })
+  const overview = useQuery<PageRecord>({
+    ...common,
+    queryKey: ['overview', environmentId],
+    queryFn: () => read('/api/v1/overview?environment_id=' + encodeURIComponent(environmentId)),
+  })
+  const inventory = useMonitorInventory(environmentId, source, interval)
+  const metric = traffic.data
+  const offline = metric?.last_received_at && traffic.dataUpdatedAt - Date.parse(metric.last_received_at) > 180_000
+  const errors = metric?.errors
+  const rate = metric?.requests && typeof errors === 'number'
+    ? numberFormat.format(Math.round(errors / metric.requests * 1000) / 10) + '%'
+    : '—'
+  const display = (value: number | null | undefined) => value == null ? '—' : numberFormat.format(value)
+  const lastRefresh = traffic.dataUpdatedAt ? secondFormat.format(traffic.dataUpdatedAt) : '—'
+  const refresh = () => void Promise.all([
+    traffic.refetch(), overview.refetch(), inventory.websites.refetch(), inventory.assets.refetch(),
+    ...(source === 'live' ? [inventory.external.refetch()] : []),
+  ])
+  return <>
+    <PageHeading page="dashboard">
+      <button className="button button-subtle" onClick={refresh}><RefreshCw size={14} /> Perbarui</button>
+    </PageHeading>
+    <div className="source-note">
+      <span className={'source-dot ' + (source === 'live' ? 'source-live' : 'source-demo')} />
+      {source === 'live' ? environmentName : 'Demo: ' + environmentName}
+      <span className="note-separator" />Cek dashboard tiap 5 detik
+      <span className="note-separator" />Diperiksa pukul {lastRefresh} WIB
+    </div>
+    <div className="kpi-grid kpi-grid-four">
+      <Kpi label="Request HTTP" value={display(metric?.requests)} detail="Jumlah tercatat dalam 60 menit" icon={Activity} accent />
+      <Kpi label="Respons 5xx" value={display(errors)} detail={rate === '—' ? 'Rasio 5xx belum tersedia' : rate + ' dari request tercatat'} icon={ShieldAlert} />
+      <Kpi label="Cakupan data" value={metric ? metric.minutes + '/60' : '—'} detail="Menit dengan minimal satu sampel" icon={Server} />
+      <Kpi label="Alert prioritas" value={fmt(overview.data?.critical_alerts)} detail={fmt(overview.data?.open_incidents) + ' insiden terbuka'} icon={Bell} />
+    </div>
+    <DashboardSources inventory={inventory} live={source === 'live'} />
+    <Panel title="Tren trafik HTTP" subtitle="Agregat per menit dari server yang mengirim log. Celah pada grafik menandakan sampel belum diterima."
+      action={<Link className="text-action" to="/alerts">Buka alert</Link>}>
+      {traffic.error && metric && <p className="monitor-source-warning">Pemeriksaan terbaru gagal. Grafik memakai data terakhir yang diterima.</p>}
+      {offline && <p className="monitor-source-warning">Sumber log terlambat. Sampel terakhir {dateTime(metric?.last_received_at)}.</p>}
+      {metric?.minutes ? <>
+        <div className="chart-wrap traffic-overview-chart">
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart data={metric.points} margin={{ top: 12, right: 18, left: 0, bottom: 6 }}>
+              <CartesianGrid stroke="#302630" vertical={false} />
+              <XAxis dataKey="at" tickFormatter={(value) => minuteFormat.format(new Date(value))} tick={{ fill: '#a8a2aa', fontSize: 11 }} minTickGap={26} />
+              <YAxis allowDecimals={false} tick={{ fill: '#a8a2aa', fontSize: 11 }} />
+              <Tooltip labelFormatter={(value) => dateTime(value)} contentStyle={{ background: '#1b181c', border: '1px solid #3a343b', borderRadius: 8 }} />
+              <Legend />
+              <Line dataKey="requests" name="Request HTTP" stroke="#8EBBFF" strokeWidth={2.5} dot={{ r: 2.5 }} isAnimationActive={false} />
+              <Line dataKey="errors" name="Respons 5xx" stroke="#F27D94" strokeWidth={2} strokeDasharray="4 3" dot={{ r: 2 }} isAnimationActive={false} />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+        <p className="panel-footnote">Sampel log terakhir {dateTime(metric.last_received_at)}. Agent mengirim rekap setelah menit selesai.</p>
+      </> : <PageState loading={traffic.isPending} error={traffic.error} empty={!traffic.isPending && !traffic.error}>
+        Belum ada sampel trafik dalam satu jam terakhir.
+      </PageState>}
+    </Panel>
+    <WebsiteTrafficPanel key={environmentId} environmentId={environmentId} interval={interval} />
+  </>
+}
 
 function ExternalMonitoringPanel({ source }: { source: string }) {
   const query = useQuery<PageRecord>({
@@ -208,7 +250,7 @@ export function MonitoringPage({ user }: { user: User }) {
 }
 
 export function AssetsPage({ user }: { user: User }) {
-  const { environmentId } = useEnvironment()
+  const { environmentId, source } = useEnvironment()
   const [params] = useSearchParams()
   const [search, setSearch] = useState('')
   const [assetFilters, setAssetFilters] = useState({ type: '', criticality: '' })
@@ -220,9 +262,19 @@ export function AssetsPage({ user }: { user: User }) {
   const [agentToken, setAgentToken] = useState('')
   const [message, setMessage] = useState('')
   const query = useQuery<ApiEnvelope<PageRecord[]>>({ queryKey: ['assets', environmentId, search, assetFilters, page], queryFn: () => { const params = new URLSearchParams({ environment_id: environmentId, page: String(page), page_size: String(pageSize) }); if (search.trim()) params.set('search', search.trim()); if (assetFilters.type) params.set('type', assetFilters.type); if (assetFilters.criticality) params.set('criticality', assetFilters.criticality); return readEnvelope(`/api/v1/assets?${params}`) }, enabled: Boolean(environmentId) })
+  const external = useExternalServers(source === 'live')
   const detail = useQuery<PageRecord>({ queryKey: ['asset', selected], queryFn: () => read(`/api/v1/assets/${selected}`), refetchInterval: LIVE_REFRESH_MS, enabled: Boolean(selected) })
   const refresh = useRefresh()
-  const rows = (query.data?.data ?? []).map((asset) => [<button key={String(asset.id)} className="table-link" onClick={() => { setSelected(String(asset.id)); setAgentToken('') }}><b>{fmt(asset.name)}</b></button>, titleCase(asset.type), titleCase(asset.criticality), fmt(asset.location, 'Belum diatur'), <Status key={`${String(asset.id)}-agent`} value={asset.agent_status} />, fmt(asset.services, '0'), dateTime(asset.agent_seen_at)])
+  const externalByKey = new Map((external.data?.servers ?? []).map((server) => [server.key, server]))
+  const rows = (query.data?.data ?? []).map((asset) => {
+    const externalKey = String(asset.external_monitor_key ?? '')
+    const monitoredServer = externalByKey.get(externalKey)
+    const isExternal = Boolean(externalKey)
+    const monitoringSource = externalKey.startsWith('hmps:') ? 'HMPS API' : externalKey.startsWith('proxmox:') ? 'Proxmox API' : 'Agent'
+    const status = isExternal ? monitoredServer?.status ?? (external.isPending ? 'connecting' : 'unknown') : asset.agent_status
+    const lastSeen = isExternal ? monitoredServer?.sampledAt : asset.agent_seen_at
+    return [<button key={String(asset.id)} className="table-link" onClick={() => { setSelected(String(asset.id)); setAgentToken('') }}><b>{fmt(asset.name)}</b></button>, titleCase(asset.type), titleCase(asset.criticality), fmt(asset.location, 'Belum diatur'), monitoringSource, <Status key={`${String(asset.id)}-monitoring`} value={status} />, fmt(asset.services, '0'), dateTime(lastSeen)]
+  })
   const create = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault(); const values = new FormData(event.currentTarget)
     try { await write('/api/v1/assets', 'POST', { name: values.get('name'), type: values.get('type'), criticality: values.get('criticality'), location: values.get('location'), environment_id: environmentId }); setMessage('Aset tersimpan.'); setShowCreate(false); await refresh() } catch (error) { setMessage(getErrorMessage(error)) }
@@ -264,7 +316,7 @@ export function AssetsPage({ user }: { user: User }) {
     {showCreate && <form className="form-panel panel" onSubmit={create}><div className="form-panel-title"><h2>Daftarkan aset</h2><button type="button" className="icon-button" onClick={() => setShowCreate(false)} aria-label="Tutup"><XCircle size={17} /></button></div><div className="form-grid"><Field label="Nama host"><input name="name" required minLength={2} maxLength={120} /></Field><Field label="Jenis"><select name="type"><option value="server">Server</option><option value="database">Database</option><option value="network">Jaringan</option><option value="application">Aplikasi</option><option value="backup">Cadangan</option></select></Field><Field label="Kritikalitas"><select name="criticality"><option value="medium">Sedang</option><option value="low">Rendah</option><option value="high">Tinggi</option><option value="critical">Kritis</option></select></Field><Field label="Lokasi"><input name="location" maxLength={120} placeholder="Contoh: Lab lokal" /></Field></div><button className="button button-primary">Simpan aset</button></form>}
     <Panel title="Filter aset" subtitle="Pencarian dan filter hanya menampilkan aset aktif pada environment terpilih."><div className="filter-grid"><Field label="Cari nama aset"><input aria-label="Cari aset" placeholder="Cari nama host…" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1) }} /></Field><Field label="Jenis aset"><select value={assetFilters.type} onChange={(event) => { setAssetFilters({ ...assetFilters, type: event.target.value }); setPage(1) }}><option value="">Semua jenis</option>{['server', 'database', 'network', 'application', 'backup'].map((value) => <option value={value} key={value}>{titleCase(value)}</option>)}</select></Field><Field label="Kritikalitas"><select value={assetFilters.criticality} onChange={(event) => { setAssetFilters({ ...assetFilters, criticality: event.target.value }); setPage(1) }}><option value="">Semua tingkat</option>{['low', 'medium', 'high', 'critical'].map((value) => <option value={value} key={value}>{titleCase(value)}</option>)}</select></Field><button className="button button-subtle" onClick={() => { setSearch(''); setAssetFilters({ type: '', criticality: '' }); setPage(1) }}>Bersihkan</button></div></Panel>
     <Panel title="Inventaris aset" subtitle={`${query.data?.total ?? 0} aset · halaman ${query.data?.page ?? page} · lingkungan terpilih`}>
-      <DataTable columns={['Nama host', 'Jenis', 'Kritikalitas', 'Lokasi', 'Agent', 'Layanan', 'Heartbeat terakhir']} rows={rows} loading={query.isPending} error={query.error} empty="Tidak ada aset yang cocok." />
+      <DataTable columns={['Nama host', 'Jenis', 'Kritikalitas', 'Lokasi', 'Sumber monitoring', 'Status', 'Probe layanan', 'Data terakhir']} rows={rows} loading={query.isPending} error={query.error} empty="Tidak ada aset yang cocok." />
       <PageControls page={query.data?.page ?? page} pageSize={pageSize} total={query.data?.total ?? 0} onPage={setPage} />
     </Panel>
     {selected && <Panel title={String(detail.data?.name ?? 'Detail aset')} subtitle="Status agent dan layanan dibaca dari heartbeat serta probe tersimpan." action={<div className="row-actions">{user.role === 'ADM' && detail.data?.source === 'live' && <><button className="text-action" onClick={() => setEditing((value) => !value)}>{editing ? 'Batal edit' : 'Edit aset'}</button><button className="text-action danger-text" onClick={() => void archiveAsset()}>Arsipkan</button></>}<button className="icon-button" onClick={() => setSelected('')} aria-label="Tutup detail"><XCircle size={17} /></button></div>}>

@@ -62,6 +62,32 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     data(res, { environment: environment.publicId, environment_name: environment.name, source: environment.source, demo: environment.source === "demo", total_assets: assets, online_agents: online, total_agents: agents.length, unknown_agents: states.filter((state) => state === "unknown").length, stale_agents: states.filter((state) => state === "stale").length, offline_agents: states.filter((state) => state === "offline").length, critical_alerts: alerts, open_incidents: incidents, active_rules: rulesCount, availability: agents.length ? Number(((online / agents.length) * 100).toFixed(1)) : null, coverage: agents.length ? Math.round((agents.filter((agent) => agent.lastFreshHeartbeatAt).length / agents.length) * 100) : 0, last_updated_at: metrics.at(-1)?.last_observed_at.toISOString() ?? null, metrics: chart, generated_at: new Date(now).toISOString() });
   });
 
+  app.get("/api/v1/monitoring/traffic", auth, async (req, res) => {
+    const environment = await scope(req);
+    if (!environment) return data(res, { points: [], requests: null, errors: null, minutes: 0, last_received_at: null });
+    const end = Math.floor(Date.now() / 60_000) * 60_000;
+    const start = end - 3_600_000;
+    const rows = await prisma.trafficWindow.groupBy({
+      by: ["windowStart"],
+      where: { asset: { environmentId: environment.id, archivedAt: null }, windowStart: { gte: new Date(start), lt: new Date(end) } },
+      _sum: { requestCount: true, error5xxCount: true },
+      _max: { receivedAt: true },
+    });
+    const byMinute = new Map(rows.map((row) => [row.windowStart.getTime(), row]));
+    const points = Array.from({ length: 60 }, (_, index) => {
+      const timestamp = start + index * 60_000;
+      const row = byMinute.get(timestamp);
+      return { at: new Date(timestamp).toISOString(), requests: row?._sum.requestCount ?? null, errors: row?._sum.error5xxCount ?? null };
+    });
+    const lastReceived = Math.max(0, ...rows.map((row) => row._max.receivedAt?.getTime() ?? 0));
+    data(res, {
+      points, minutes: rows.length,
+      requests: rows.length ? rows.reduce((total, row) => total + (row._sum.requestCount ?? 0), 0) : null,
+      errors: rows.length ? rows.reduce((total, row) => total + (row._sum.error5xxCount ?? 0), 0) : null,
+      last_received_at: lastReceived ? new Date(lastReceived).toISOString() : null,
+    });
+  });
+
   app.get("/api/v1/monitoring/websites", auth, async (req, res) => {
     const environment = await scope(req);
     if (!environment) return data(res, []);
@@ -118,7 +144,7 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     const criticality = typeof req.query.criticality === "string" && ["low", "medium", "high", "critical"].includes(req.query.criticality) ? req.query.criticality : undefined;
     const where: Prisma.AssetWhereInput = { environmentId: environment.id, archivedAt: null, ...(term ? { name: { contains: term } } : {}), ...(type ? { type } : {}), ...(criticality ? { criticality } : {}) };
     const [items, total] = await Promise.all([prisma.asset.findMany({ where, include: { agents: { orderBy: { createdAt: "desc" }, take: 1 }, services: { where: { active: true } } }, orderBy: { name: "asc" }, skip: (page - 1) * pageSize, take: pageSize }), prisma.asset.count({ where })]);
-    data(res, items.map((asset) => ({ id: asset.publicId, name: asset.name, type: asset.type, criticality: asset.criticality, location: asset.location, agent_status: freshness(asset.agents[0]?.lastFreshHeartbeatAt), agent_seen_at: asset.agents[0]?.lastFreshHeartbeatAt?.toISOString() ?? null, services: asset.services.length, updated_at: asset.updatedAt.toISOString() })), 200, { page, page_size: pageSize, total, environment_id: environment.publicId, source: environment.source });
+    data(res, items.map((asset) => ({ id: asset.publicId, name: asset.name, external_monitor_key: asset.externalMonitorKey, type: asset.type, criticality: asset.criticality, location: asset.location, agent_status: freshness(asset.agents[0]?.lastFreshHeartbeatAt), agent_seen_at: asset.agents[0]?.lastFreshHeartbeatAt?.toISOString() ?? null, services: asset.services.length, updated_at: asset.updatedAt.toISOString() })), 200, { page, page_size: pageSize, total, environment_id: environment.publicId, source: environment.source });
   });
   app.post("/api/v1/assets", auth, roles("ADM"), async (req, res) => {
     const input = validate(assetInput, req.body, res); if (!input) return;
