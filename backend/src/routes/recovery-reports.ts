@@ -18,7 +18,11 @@ export function registerRecoveryReportsRoutes(app: Express, context: ApiRouteCon
     });
     data(res, record, 202);
   });
-  app.get("/api/v1/backup-records", auth, async (_req, res) => data(res, await prisma.backupRecord.findMany({ include: { job: { include: { asset: { select: { name: true } } } } }, orderBy: { startedAt: "desc" }, take: 100 })));
+  app.get("/api/v1/backup-records", auth, async (req, res) => {
+    const eligibleForRestore = req.query.eligible_for_restore === "true";
+    const where = eligibleForRestore ? { status: "succeeded", verificationStatus: "verified", storageKey: { not: null }, sha256: { not: null } } : {};
+    data(res, await prisma.backupRecord.findMany({ where, include: { job: { include: { asset: { select: { name: true } } } } }, orderBy: { startedAt: "desc" }, take: 100 }));
+  });
   app.post("/api/v1/backup-records/:id/verify", auth, roles("ADM", "OPS"), async (req, res) => {
     const record = await prisma.backupRecord.findUnique({ where: { publicId: pathParam(req, "id") } }); if (!record?.storageKey || record.status !== "succeeded") return problem(res, 409, "BACKUP_NOT_READY", "Berkas backup belum berhasil dibuat.");
     await prisma.backgroundJob.create({ data: { publicId: ulid(), jobType: "backup_verify", payload: { backup_record_id: record.publicId }, status: "queued", availableAt: new Date() } });
