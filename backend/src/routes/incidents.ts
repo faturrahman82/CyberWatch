@@ -2,6 +2,7 @@ import { ulid } from 'ulid'
 import { z } from 'zod'
 import { prisma } from '../db.js'
 import { Prisma } from '../generated/prisma/client.js'
+import { getExternalMonitoringSnapshot } from '../external-monitoring.js'
 import type { ApiRouteContext } from './context.js'
 import type { Express } from 'express'
 
@@ -13,7 +14,7 @@ export function registerIncidentsRoutes(app: Express, context: ApiRouteContext) 
     const now = new Date();
     const hourAgo = new Date(now.getTime() - 60 * 60 * 1000);
     const [assets, trafficSummary, latestLoginEvent, failedLogins, successfulLogins] = await Promise.all([
-      prisma.asset.findMany({ where: { environmentId: environment.id, archivedAt: null }, select: { id: true, name: true }, orderBy: { name: "asc" } }),
+      prisma.asset.findMany({ where: { environmentId: environment.id, archivedAt: null }, select: { id: true, name: true, externalMonitorKey: true }, orderBy: { name: "asc" } }),
       prisma.trafficWindow.aggregate({ where: { asset: { environmentId: environment.id }, windowStart: { gte: hourAgo } }, _sum: { requestCount: true, error5xxCount: true }, _count: { _all: true } }),
       prisma.securityEvent.findFirst({ where: { environmentId: environment.id, source: "application", category: { in: ["security.login_failed", "security.login_succeeded"] } }, orderBy: { observedAt: "desc" }, select: { observedAt: true } }),
       prisma.securityEvent.count({ where: { environmentId: environment.id, source: "application", category: "security.login_failed", observedAt: { gte: hourAgo } } }),
@@ -45,6 +46,10 @@ export function registerIncidentsRoutes(app: Express, context: ApiRouteContext) 
       if (group.website) names.add(group.website);
       websiteNames.set(group.assetId, names);
     }
+    const hmps = environment.source === "live" ? getExternalMonitoringSnapshot().hmps : null;
+    const hmpsNetwork = hmps?.metrics?.network as Record<string, unknown> | undefined;
+    const hmpsReceive = typeof hmpsNetwork?.receiveBytesPerSecond === "number" && Number.isFinite(hmpsNetwork.receiveBytesPerSecond) ? hmpsNetwork.receiveBytesPerSecond : null;
+    const hmpsTransmit = typeof hmpsNetwork?.transmitBytesPerSecond === "number" && Number.isFinite(hmpsNetwork.transmitBytesPerSecond) ? hmpsNetwork.transmitBytesPerSecond : null;
     const serverSources = assets.map((asset) => {
       const websites = [...(websiteNames.get(asset.id) ?? new Set<string>([""]))].sort();
       const network = latestMetrics.find((row) => row.asset_id === asset.id)!;
@@ -62,7 +67,8 @@ export function registerIncidentsRoutes(app: Express, context: ApiRouteContext) 
         const latest = groups.reduce<Date | null>((max, row) => row._max.observedAt && (!max || row._max.observedAt > max) ? row._max.observedAt : max, null);
         return { source, status: latest ? (now.getTime() - latest.getTime() <= 300_000 ? "online" : "stale") : "waiting", last_event_at: latest?.toISOString() ?? null, records: count, websites: groups.map((row) => row.website).filter((value): value is string => Boolean(value)).sort() };
       });
-      return { asset: asset.name, network: { status: !hasNetwork ? "waiting" : networkFresh ? "online" : "stale", last_seen_at: hasNetwork ? metric!.receivedAt.toISOString() : null, receive_bytes_per_second: network.receive_bytes_per_second, transmit_bytes_per_second: network.transmit_bytes_per_second }, websites: siteTraffic, security_sources: security };
+      const useHmps = asset.externalMonitorKey === "hmps:host" && hmps?.lastSuccessAt && (hmpsReceive !== null || hmpsTransmit !== null) && !networkFresh;
+      return { asset: asset.name, network: useHmps ? { source: "HMPS API", status: hmps.state === "online" || hmps.state === "partial" ? "online" : "stale", last_seen_at: hmps.lastSuccessAt, receive_bytes_per_second: hmpsReceive, transmit_bytes_per_second: hmpsTransmit } : { source: hasNetwork ? "Agent" : null, status: !hasNetwork ? "waiting" : networkFresh ? "online" : "stale", last_seen_at: hasNetwork ? metric!.receivedAt.toISOString() : null, receive_bytes_per_second: network.receive_bytes_per_second, transmit_bytes_per_second: network.transmit_bytes_per_second }, websites: siteTraffic, security_sources: security };
     });
     const latestTrafficReceived = trafficGroups.reduce<Date | null>((latest, row) => row._max.receivedAt && (!latest || row._max.receivedAt > latest) ? row._max.receivedAt : latest, null);
     const latestNetworkReceived = latestMetrics.reduce<Date | null>((latest, row) => row.latest && (!latest || row.latest.receivedAt > latest) ? row.latest.receivedAt : latest, null);
