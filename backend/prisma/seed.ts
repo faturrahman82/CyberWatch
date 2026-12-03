@@ -19,6 +19,9 @@ async function main() {
     { key: "security.login_failed", name: "Kegagalan autentikasi berulang", category: "security.login_failed", config: { threshold: 5, window_minutes: 10, severity: "high" } },
     { key: "security.http_traffic_anomaly", name: "Dugaan lonjakan trafik HTTP", category: "security.http_traffic_anomaly", config: { request_threshold: 120, error_rate_percent: 20, burst_multiplier: 2, severity: "high" } },
     { key: "security.password_spray", name: "Dugaan password spray", category: "security.password_spray", config: { threshold: 5, window_minutes: 5, severity: "high" } },
+    { key: "security.firewall.denied", name: "Dugaan pemindaian firewall", category: "security.firewall.denied", config: { threshold: 12, window_minutes: 1, severity: "high" } },
+    { key: "network.connection_limited", name: "Lonjakan pembatasan koneksi", category: "network.connection_limited", config: { threshold: 5, window_minutes: 1, severity: "high" } },
+    { key: "security.reverse_proxy.blocked", name: "Lonjakan blokir reverse proxy", category: "security.reverse_proxy.blocked", config: { threshold: 20, window_minutes: 1, severity: "medium" } },
   ];
   for (const rule of ruleRows) {
     const saved = await prisma.detectionRule.upsert({ where: { key: rule.key }, create: { ...rule, version: 1, enabled: true }, update: { name: rule.name } });

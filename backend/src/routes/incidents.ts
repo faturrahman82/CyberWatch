@@ -12,35 +12,87 @@ export function registerIncidentsRoutes(app: Express, context: ApiRouteContext) 
     const environment = await scope(req); if (!environment) return data(res, { sources: [] });
     const now = new Date();
     const hourAgo = new Date(now.getTime() - 60 * 60 * 1000);
-    const [latestTraffic, trafficSummary, latestLoginEvent, failedLogins, successfulLogins] = await Promise.all([
-      prisma.trafficWindow.findFirst({ where: { asset: { environmentId: environment.id } }, include: { asset: { select: { name: true } } }, orderBy: [{ windowStart: "desc" }, { receivedAt: "desc" }] }),
+    const [assets, trafficSummary, latestLoginEvent, failedLogins, successfulLogins] = await Promise.all([
+      prisma.asset.findMany({ where: { environmentId: environment.id, archivedAt: null }, select: { id: true, name: true }, orderBy: { name: "asc" } }),
       prisma.trafficWindow.aggregate({ where: { asset: { environmentId: environment.id }, windowStart: { gte: hourAgo } }, _sum: { requestCount: true, error5xxCount: true }, _count: { _all: true } }),
       prisma.securityEvent.findFirst({ where: { environmentId: environment.id, source: "application", category: { in: ["security.login_failed", "security.login_succeeded"] } }, orderBy: { observedAt: "desc" }, select: { observedAt: true } }),
       prisma.securityEvent.count({ where: { environmentId: environment.id, source: "application", category: "security.login_failed", observedAt: { gte: hourAgo } } }),
       prisma.securityEvent.count({ where: { environmentId: environment.id, source: "application", category: "security.login_succeeded", observedAt: { gte: hourAgo } } }),
     ]);
-    const trafficFresh = latestTraffic && now.getTime() - latestTraffic.receivedAt.getTime() <= 180_000;
     const requestCount = trafficSummary._sum.requestCount ?? 0;
     const errorCount = trafficSummary._sum.error5xxCount ?? 0;
+    const assetIds = assets.map((asset) => asset.id);
+    const [trafficGroups, eventGroups, latestMetrics] = await Promise.all([
+      assetIds.length ? prisma.trafficWindow.groupBy({ by: ["assetId", "website"], where: { assetId: { in: assetIds }, windowStart: { gte: hourAgo } }, _sum: { requestCount: true, error5xxCount: true }, _max: { receivedAt: true }, _count: { _all: true } }) : [],
+      prisma.securityEvent.groupBy({ by: ["source", "assetId", "website"], where: { environmentId: environment.id, source: { in: ["website_auth", "firewall", "reverse_proxy"] } }, _count: { _all: true }, _max: { observedAt: true } }),
+      Promise.all(assets.map(async (asset) => {
+        const latest = await prisma.serverMetric.findFirst({ where: { assetId: asset.id }, orderBy: { observedAt: "desc" }, select: { agentId: true, observedAt: true, receivedAt: true, networkBytesRecv: true, networkBytesSent: true } });
+        const previous = latest ? await prisma.serverMetric.findFirst({ where: { assetId: asset.id, agentId: latest.agentId, observedAt: { lt: latest.observedAt } }, orderBy: { observedAt: "desc" }, select: { observedAt: true, networkBytesRecv: true, networkBytesSent: true } }) : null;
+        const elapsed = previous ? (latest!.observedAt.getTime() - previous.observedAt.getTime()) / 1000 : 0;
+        const rate = (current: bigint | null, prior: bigint | null) => current != null && prior != null && elapsed > 0 && current >= prior ? Number(current - prior) / elapsed : null;
+        return { asset_id: asset.id, latest, previous, receive_bytes_per_second: rate(latest?.networkBytesRecv ?? null, previous?.networkBytesRecv ?? null), transmit_bytes_per_second: rate(latest?.networkBytesSent ?? null, previous?.networkBytesSent ?? null) };
+      })),
+    ]);
+    const websiteNames = new Map<bigint, Set<string>>();
+    for (const group of trafficGroups) {
+      const names = websiteNames.get(group.assetId) ?? new Set<string>();
+      names.add(group.website);
+      websiteNames.set(group.assetId, names);
+    }
+    for (const group of eventGroups) {
+      if (group.assetId === null) continue;
+      const names = websiteNames.get(group.assetId) ?? new Set<string>();
+      if (group.website) names.add(group.website);
+      websiteNames.set(group.assetId, names);
+    }
+    const serverSources = assets.map((asset) => {
+      const websites = [...(websiteNames.get(asset.id) ?? new Set<string>([""]))].sort();
+      const network = latestMetrics.find((row) => row.asset_id === asset.id)!;
+      const metric = network.latest;
+      const hasNetwork = metric?.networkBytesRecv != null && metric.networkBytesSent != null;
+      const networkFresh = hasNetwork && now.getTime() - metric!.receivedAt.getTime() <= 90_000;
+      const siteTraffic = websites.map((website) => {
+        const group = trafficGroups.find((row) => row.assetId === asset.id && row.website === website);
+        const fresh = group?._max.receivedAt && now.getTime() - group._max.receivedAt.getTime() <= 180_000;
+        return { website: website || null, status: !group ? "waiting" : fresh ? "online" : "stale", last_seen_at: group?._max.receivedAt?.toISOString() ?? null, requests_last_hour: group?._sum.requestCount ?? 0, errors_5xx_last_hour: group?._sum.error5xxCount ?? 0, windows_last_hour: group?._count._all ?? 0 };
+      });
+      const security = ["website_auth", "firewall", "reverse_proxy"].map((source) => {
+        const groups = eventGroups.filter((row) => row.assetId === asset.id && row.source === source);
+        const count = groups.reduce((total, row) => total + row._count._all, 0);
+        const latest = groups.reduce<Date | null>((max, row) => row._max.observedAt && (!max || row._max.observedAt > max) ? row._max.observedAt : max, null);
+        return { source, status: latest ? (now.getTime() - latest.getTime() <= 300_000 ? "online" : "stale") : "waiting", last_event_at: latest?.toISOString() ?? null, records: count, websites: groups.map((row) => row.website).filter((value): value is string => Boolean(value)).sort() };
+      });
+      return { asset: asset.name, network: { status: !hasNetwork ? "waiting" : networkFresh ? "online" : "stale", last_seen_at: hasNetwork ? metric!.receivedAt.toISOString() : null, receive_bytes_per_second: network.receive_bytes_per_second, transmit_bytes_per_second: network.transmit_bytes_per_second }, websites: siteTraffic, security_sources: security };
+    });
+    const latestTrafficReceived = trafficGroups.reduce<Date | null>((latest, row) => row._max.receivedAt && (!latest || row._max.receivedAt > latest) ? row._max.receivedAt : latest, null);
+    const latestNetworkReceived = latestMetrics.reduce<Date | null>((latest, row) => row.latest && (!latest || row.latest.receivedAt > latest) ? row.latest.receivedAt : latest, null);
+    const hasRecentNetwork = latestMetrics.some((row) => row.latest?.networkBytesRecv != null && row.latest.networkBytesSent != null && now.getTime() - row.latest.receivedAt.getTime() <= 90_000);
+    const hasNetwork = latestMetrics.some((row) => row.latest?.networkBytesRecv != null && row.latest.networkBytesSent != null);
     data(res, { environment: { id: environment.publicId, name: environment.name, source: environment.source }, sources: [
-      { key: "apache_access_log", name: "Log trafik Apache", status: environment.source === "demo" ? "not_configured" : !latestTraffic ? "waiting" : trafficFresh ? "online" : "stale", asset: latestTraffic?.asset.name ?? null, last_seen_at: latestTraffic?.receivedAt.toISOString() ?? null, last_window_start: latestTraffic?.windowStart.toISOString() ?? null, requests_last_hour: requestCount, errors_5xx_last_hour: errorCount, error_rate_percent: requestCount ? Number((errorCount / requestCount * 100).toFixed(1)) : 0, windows_last_hour: trafficSummary._count._all },
+      { key: "apache_access_log", name: "Log trafik Apache", status: environment.source === "demo" ? "not_configured" : !latestTrafficReceived ? "waiting" : now.getTime() - latestTrafficReceived.getTime() <= 180_000 ? "online" : "stale", last_seen_at: latestTrafficReceived?.toISOString() ?? null, asset_count: new Set(trafficGroups.map((row) => row.assetId)).size, website_count: trafficGroups.length, requests_last_hour: requestCount, errors_5xx_last_hour: errorCount, error_rate_percent: requestCount ? Number((errorCount / requestCount * 100).toFixed(1)) : 0, windows_last_hour: trafficSummary._count._all },
       { key: "cyberwatch_login", name: "Log autentikasi CyberWatch", status: environment.source === "live" ? "connected" : "not_configured", last_event_at: latestLoginEvent?.observedAt.toISOString() ?? null, failed_last_hour: failedLogins, succeeded_last_hour: successfulLogins },
-    ] });
+      { key: "host_network", name: "Metrik jaringan agent", status: hasRecentNetwork ? "online" : hasNetwork ? "stale" : "waiting", last_seen_at: latestNetworkReceived?.toISOString() ?? null, asset_count: latestMetrics.filter((row) => row.latest?.networkBytesRecv != null && row.latest.networkBytesSent != null).length },
+      ...["website_auth", "firewall", "reverse_proxy"].map((key) => {
+        const groups = eventGroups.filter((row) => row.source === key);
+        const latest = groups.reduce<Date | null>((max, row) => row._max.observedAt && (!max || row._max.observedAt > max) ? row._max.observedAt : max, null);
+        return { key, name: key === "website_auth" ? "Log autentikasi website" : key === "firewall" ? "Event firewall" : "Log reverse proxy", status: !latest ? "waiting" : now.getTime() - latest.getTime() <= 300_000 ? "online" : "stale", last_event_at: latest?.toISOString() ?? null, records: groups.reduce((total, row) => total + row._count._all, 0) };
+      }),
+    ], servers: serverSources });
   });
 
   app.get("/api/v1/events", auth, async (req, res) => {
     const environment = await scope(req); if (!environment) return data(res, []);
     const page = Math.max(1, Number(req.query.page) || 1); const pageSize = Math.min(100, Math.max(1, Number(req.query.page_size) || 25));
     const category = typeof req.query.category === "string" ? req.query.category.slice(0, 64) : undefined;
-    const source = typeof req.query.source === "string" && ["agent", "application"].includes(req.query.source) ? req.query.source : undefined;
+    const source = typeof req.query.source === "string" && /^[a-z_]{1,32}$/.test(req.query.source) ? req.query.source : undefined;
     const assetId = typeof req.query.asset_id === "string" ? req.query.asset_id.slice(0, 26) : undefined;
     const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 100) : "";
     const from = typeof req.query.from === "string" && !Number.isNaN(Date.parse(req.query.from)) ? new Date(req.query.from) : undefined;
     const to = typeof req.query.to === "string" && !Number.isNaN(Date.parse(req.query.to)) ? new Date(req.query.to) : undefined;
     if (from && to && to <= from) return problem(res, 422, "INVALID_RANGE", "Rentang waktu event tidak valid.");
-    const where: Prisma.SecurityEventWhereInput = { environmentId: environment.id, ...(category ? { category } : {}), ...(source ? { source } : {}), ...(assetId ? { asset: { publicId: assetId } } : {}), ...(from || to ? { observedAt: { ...(from ? { gte: from } : {}), ...(to ? { lt: to } : {}) } } : {}), ...(search ? { OR: [{ category: { contains: search } }, { actorRef: { contains: search } }, { asset: { name: { contains: search } } }] } : {}) };
+    const where: Prisma.SecurityEventWhereInput = { environmentId: environment.id, ...(category ? { category } : {}), ...(source ? { source } : {}), ...(assetId ? { asset: { publicId: assetId } } : {}), ...(from || to ? { observedAt: { ...(from ? { gte: from } : {}), ...(to ? { lt: to } : {}) } } : {}), ...(search ? { OR: [{ category: { contains: search } }, { website: { contains: search.toLowerCase() } }, { actorRef: { contains: search } }, { asset: { name: { contains: search } } }] } : {}) };
     const [events, total] = await Promise.all([prisma.securityEvent.findMany({ where, include: { asset: true }, orderBy: { observedAt: "desc" }, skip: (page - 1) * pageSize, take: pageSize }), prisma.securityEvent.count({ where })]);
-    data(res, events.map((event) => ({ id: event.id.toString(), category: event.category, source: event.source, actor_ref: event.actorRef, asset: event.asset?.name ?? "—", observed_at: event.observedAt.toISOString(), received_at: event.receivedAt.toISOString(), metadata: event.metadata })), 200, { page, page_size: pageSize, total });
+    data(res, events.map((event) => ({ id: event.id.toString(), category: event.category, source: event.source, actor_ref: event.actorRef, asset: event.asset?.name ?? "—", website: event.website, observed_at: event.observedAt.toISOString(), received_at: event.receivedAt.toISOString(), metadata: event.metadata })), 200, { page, page_size: pageSize, total });
   });
   app.get("/api/v1/alerts", auth, async (req, res) => {
     const environment = await scope(req); if (!environment) return data(res, []);

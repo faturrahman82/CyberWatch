@@ -8,7 +8,7 @@ import { registerAdministrationRoutes } from './routes/administration.js'
 import { registerExternalMonitoringRoutes } from './routes/external-monitoring.js'
 import { startExternalMonitoring } from './external-monitoring.js'
 import type { ApiRouteContext } from './routes/context.js'
-import { createHash, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import session from "express-session";
 import helmet from "helmet";
@@ -107,7 +107,7 @@ const audit = (tx: Pick<typeof prisma, "auditLog">, req: Request, action: string
 const recordApplicationEvent = async (req: Request, category: string, actor: string, metadata: Record<string, string>, sourceIdentifier?: string) => {
   const environment = await prisma.environment.findFirst({ where: { active: true, source: "live" }, orderBy: { name: "asc" } });
   if (!environment) return;
-  const actorRef = `[redacted:${createHash("sha256").update(actor).digest("hex").slice(0, 12)}]`;
+  const actorRef = pseudonymizeSource(actor)!;
   const observedAt = new Date();
   await prisma.$transaction(async (tx) => {
     if (category === "security.login_failed") {

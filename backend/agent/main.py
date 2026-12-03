@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import os
 import re
@@ -23,6 +24,14 @@ PROBES = {
 APACHE_COMMON = re.compile(rb'^\S+ \S+ \S+ \[([^\]]+)\] "[^"]*" (\d{3})(?: |$)')
 APACHE_WEBSITE = re.compile(rb'^([a-zA-Z0-9][a-zA-Z0-9.-]{0,252}) \[([^\]]+)\] (\d{3})$')
 TRAFFIC_STATE_PATH = Path(__file__).with_name("traffic-state.json")
+SECURITY_STATE_PATH = Path(__file__).with_name("security-state.json")
+SECURITY_EVENT_TYPES = {
+    "login_failed": ("security.login_failed", "website_auth"),
+    "login_succeeded": ("security.login_succeeded", "website_auth"),
+    "firewall_denied": ("security.firewall.denied", "firewall"),
+    "connection_rate_limited": ("network.connection_limited", "firewall"),
+    "proxy_blocked": ("security.reverse_proxy.blocked", "reverse_proxy"),
+}
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("cyberwatch-agent")
 
@@ -42,6 +51,14 @@ def load_config() -> dict:
     config["api_url"] = api_url
     config["interval_seconds"] = min(300, max(15, int(config.get("interval_seconds", 30))))
     config["probes"] = [key for key in config.get("probes", []) if key in PROBES]
+    security_logs = config.get("security_logs", [])
+    if not isinstance(security_logs, list) or len(security_logs) > 20:
+        raise ValueError("security_logs harus berupa maksimal 20 sumber log")
+    for source in security_logs:
+        if not isinstance(source, dict) or not isinstance(source.get("path"), str) or not source["path"] or source.get("source") not in ("website_auth", "firewall", "reverse_proxy"):
+            raise ValueError("Setiap security_logs harus memiliki path dan source yang valid")
+    if config.get("security_log_path") and config.get("security_log_source") not in ("website_auth", "firewall", "reverse_proxy"):
+        raise ValueError("security_log_source harus website_auth, firewall, atau reverse_proxy")
     custom = config.get("tcp_probes", {})
     if not isinstance(custom, dict) or len(custom) > 20:
         raise ValueError("tcp_probes harus berupa maksimal 20 port lokal")
@@ -86,6 +103,7 @@ def metrics_sample() -> dict:
     except OSError:
         disk_pct = None
         mount = None
+    network = psutil.net_io_counters()
     return {
         "event_id": uuid.uuid4().hex,
         "observed_at": now_iso(),
@@ -94,6 +112,8 @@ def metrics_sample() -> dict:
         "disk_pct": round(disk_pct, 2) if disk_pct is not None else None,
         "disk_mount": mount,
         "uptime_s": max(0, int(time.time() - psutil.boot_time())),
+        "network_bytes_sent": network.bytes_sent if network else None,
+        "network_bytes_recv": network.bytes_recv if network else None,
     }
 
 
@@ -251,6 +271,113 @@ def send_traffic_windows(config: dict) -> None:
         _save_traffic_state(state)
 
 
+def normalize_security_event(event: object, line: bytes, configured_source: str) -> dict | None:
+    if not isinstance(event, dict):
+        return None
+    try:
+        event_type = str(event.get("event_type", ""))
+        category, expected_source = SECURITY_EVENT_TYPES[event_type]
+    except (KeyError, TypeError):
+        return None
+    if expected_source != configured_source and not (configured_source == "reverse_proxy" and event_type == "firewall_denied"):
+        return None
+    website = str(event.get("website", "")).strip().lower()
+    if website and not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", website):
+        return None
+    event_id = event.get("event_id")
+    if not isinstance(event_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{8,100}", event_id):
+        event_id = hashlib.sha256(line).hexdigest()
+    observed_at = event.get("observed_at")
+    if observed_at is not None and not isinstance(observed_at, str):
+        return None
+    if observed_at:
+        try:
+            parsed_at = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed_at.tzinfo is None:
+            return None
+        observed_at = parsed_at.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    actor_ref = event.get("actor_ref")
+    source_ref = event.get("source_ref")
+    if actor_ref is not None and not isinstance(actor_ref, str):
+        return None
+    if source_ref is not None and not isinstance(source_ref, str):
+        return None
+    if configured_source == "website_auth" and event_type == "login_failed" and not source_ref:
+        return None
+    metadata = {key: event[key] for key in ("event_type", "result", "protocol", "port", "action", "decision") if key in event and isinstance(event[key], (str, int, float, bool))}
+    payload = {
+        "event_id": event_id,
+        "category": category,
+        "source_type": configured_source,
+        "observed_at": observed_at or now_iso(),
+        "metadata": metadata,
+    }
+    if actor_ref:
+        payload["actor_ref"] = actor_ref[:160]
+    if source_ref:
+        payload["source_ref"] = source_ref[:160]
+    if website:
+        payload["website"] = website
+    return payload
+
+
+def send_security_log(config: dict) -> None:
+    configured_logs = config.get("security_logs", [])
+    if config.get("security_log_path"):
+        configured_logs = [*configured_logs, {"path": config["security_log_path"], "source": config["security_log_source"]}]
+    if not configured_logs:
+        return
+    try:
+        state = json.loads(SECURITY_STATE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        state = {}
+    except (OSError, json.JSONDecodeError) as error:
+        log.warning("Checkpoint log keamanan belum dapat dibaca (%s).", type(error).__name__)
+        return
+    changed = False
+    for configured in configured_logs:
+        log_path = Path(configured["path"])
+        configured_source = configured["source"]
+        checkpoint_key = hashlib.sha256(f"{configured_source}:{log_path}".encode()).hexdigest()[:24]
+        try:
+            info = log_path.stat()
+            source_state = state.get(checkpoint_key)
+            if not isinstance(source_state, dict):
+                state[checkpoint_key] = {"identity": f"{info.st_dev}:{info.st_ino}", "offset": info.st_size}
+                changed = True
+                log.info("Sumber log keamanan %s tersambung; log historis dilewati.", configured_source)
+                continue
+            identity = f"{info.st_dev}:{info.st_ino}"
+            if source_state.get("identity") != identity or int(source_state.get("offset", 0)) > info.st_size:
+                source_state = {"identity": identity, "offset": 0}
+            with log_path.open("rb") as source:
+                source.seek(int(source_state.get("offset", 0)))
+                chunk = source.read(1024 * 1024)
+                line_end = chunk.rfind(b"\n") + 1
+                for line in chunk[:line_end].splitlines():
+                    try:
+                        payload = normalize_security_event(json.loads(line), line, configured_source)
+                    except (ValueError, TypeError, json.JSONDecodeError):
+                        payload = None
+                    if payload is None:
+                        log.warning("Baris log %s dilewati karena format atau tipe sumbernya tidak sesuai.", configured_source)
+                        continue
+                    if not send(config, "events", payload):
+                        return
+                source_state["offset"] = int(source_state.get("offset", 0)) + line_end
+                source_state["identity"] = identity
+                state[checkpoint_key] = source_state
+                changed = True
+        except OSError as error:
+            log.warning("Log keamanan %s belum dapat diproses (%s).", configured_source, type(error).__name__)
+    if changed:
+        temporary = SECURITY_STATE_PATH.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(temporary, SECURITY_STATE_PATH)
+
+
 def run() -> None:
     config = load_config()
     log.info("Agent aktif; interval %s detik, probe %s.", config["interval_seconds"], len(config["probes"]))
@@ -268,6 +395,7 @@ def run() -> None:
                 apache_available = result["result"] == "online"
         if apache_available:
             send_traffic_windows(config)
+        send_security_log(config)
         time.sleep(config["interval_seconds"])
 
 

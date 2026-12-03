@@ -2,5 +2,11 @@
   "api_url": "http://127.0.0.1:4000",
   "token": "cw_agent_replace-after-enrollment",
   "interval_seconds": 15,
-  "probes": ["mysql_laragon", "cyberwatch_api"]
+  "probes": ["mysql_laragon", "cyberwatch_api"],
+  "traffic_log_path": "/var/log/apache2/cyberwatch-websites.log",
+  "security_logs": [
+    { "path": "/var/log/cyberwatch/website-auth.jsonl", "source": "website_auth" },
+    { "path": "/var/log/cyberwatch/firewall.jsonl", "source": "firewall" },
+    { "path": "/var/log/cyberwatch/reverse-proxy.jsonl", "source": "reverse_proxy" }
+  ]
 }

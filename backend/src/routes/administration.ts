@@ -63,6 +63,9 @@ export function registerAdministrationRoutes(app: Express, context: ApiRouteCont
       "security.login_failed": z.object({ threshold: z.number().int().min(2).max(100), window_minutes: z.number().int().min(1).max(60), severity: z.enum(["low", "medium", "high", "critical"]) }).strict(),
       "security.http_traffic_anomaly": trafficRuleConfig,
       "security.password_spray": z.object({ threshold: z.number().int().min(3).max(100), window_minutes: z.number().int().min(1).max(15), severity: z.enum(["low", "medium", "high", "critical"]) }).strict(),
+      "security.firewall.denied": z.object({ threshold: z.number().int().min(2).max(10_000), window_minutes: z.number().int().min(1).max(60), severity: z.enum(["low", "medium", "high", "critical"]) }).strict(),
+      "network.connection_limited": z.object({ threshold: z.number().int().min(2).max(10_000), window_minutes: z.number().int().min(1).max(60), severity: z.enum(["low", "medium", "high", "critical"]) }).strict(),
+      "security.reverse_proxy.blocked": z.object({ threshold: z.number().int().min(2).max(10_000), window_minutes: z.number().int().min(1).max(60), severity: z.enum(["low", "medium", "high", "critical"]) }).strict(),
     };
     const config = configSchemas[rule.key]?.safeParse(input.config);
     if (!config?.success) return problem(res, 422, "INVALID_RULE_CONFIG", "Konfigurasi tidak sesuai skema aturan ini.");

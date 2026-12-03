@@ -8,6 +8,7 @@ import type { Express, NextFunction, Request, Response } from 'express'
 import { rateLimit } from 'express-rate-limit'
 import { evaluateServiceProbe, serviceHealth, serviceProbes } from '../service-monitoring.js'
 import { evaluateTrafficWindow } from '../traffic-detection.js'
+import { evaluatePasswordSpray, pseudonymizeSource } from '../security-detection.js'
 
 type AgentRequest = Request & { agent?: { id: bigint; assetId: bigint; publicId: string } }
 const agentIngestLimiter = rateLimit({
@@ -209,7 +210,7 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     data(res, { id: asset.publicId, name: asset.name, type: asset.type, criticality: asset.criticality, location: asset.location, environment: asset.environment.name, source: asset.environment.source, agent_status: freshness(latestAgent?.lastFreshHeartbeatAt), agents: asset.agents.map((agent) => ({ id: agent.publicId, name: agent.name, revoked: Boolean(agent.revokedAt), last_seen_at: agent.lastFreshHeartbeatAt?.toISOString() ?? null })), services: asset.services.map((service) => {
       const { lastKnown, ...health } = describeService(service);
       return { id: service.publicId, name: service.name, probeConfigKey: service.probeConfigKey, lastKnownStatus: lastKnown, ...health };
-    }), metrics: asset.metrics.map((point) => ({ at: point.observedAt.toISOString(), cpu: point.cpuPct === null ? null : Number(point.cpuPct), memory: point.ramPct === null ? null : Number(point.ramPct), disk: point.diskPct === null ? null : Number(point.diskPct) })) });
+    }), metrics: asset.metrics.map((point) => ({ at: point.observedAt.toISOString(), cpu: point.cpuPct === null ? null : Number(point.cpuPct), memory: point.ramPct === null ? null : Number(point.ramPct), disk: point.diskPct === null ? null : Number(point.diskPct), network_sent_bytes: point.networkBytesSent?.toString() ?? null, network_recv_bytes: point.networkBytesRecv?.toString() ?? null })) });
   });
   app.post("/api/v1/assets/:id/agents", auth, roles("ADM"), async (req, res) => {
     const input = validate(z.object({ name: z.string().trim().min(2).max(120) }), req.body, res); if (!input) return;
@@ -252,11 +253,11 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     } catch (error) { if ((error as { code?: string }).code === "P2002") return data(res, { accepted: true, duplicate: true }, 200); throw error; }
   });
   app.post("/api/v1/ingest/metrics", bearer, agentIngestLimiter, async (req, res) => {
-    const input = validate(z.object({ event_id: ingestId, observed_at: z.string().datetime(), cpu_pct: z.number().min(0).max(100).nullable(), ram_pct: z.number().min(0).max(100).nullable(), disk_pct: z.number().min(0).max(100).nullable(), disk_mount: z.string().max(255).nullable().optional(), uptime_s: z.number().int().nonnegative().nullable() }), req.body, res); if (!input) return;
+    const input = validate(z.object({ event_id: ingestId, observed_at: z.string().datetime(), cpu_pct: z.number().min(0).max(100).nullable(), ram_pct: z.number().min(0).max(100).nullable(), disk_pct: z.number().min(0).max(100).nullable(), disk_mount: z.string().max(255).nullable().optional(), uptime_s: z.number().int().nonnegative().nullable(), network_bytes_sent: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable().optional(), network_bytes_recv: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable().optional() }), req.body, res); if (!input) return;
     const agent = (req as AgentRequest).agent!;
     try {
       const result = await prisma.$transaction(async (tx) => {
-        const created = await tx.serverMetric.create({ data: { assetId: agent.assetId, agentId: agent.id, eventId: input.event_id, observedAt: new Date(input.observed_at), cpuPct: input.cpu_pct, ramPct: input.ram_pct, diskPct: input.disk_pct, diskMount: input.disk_mount, uptimeS: input.uptime_s === null ? null : BigInt(input.uptime_s) } });
+        const created = await tx.serverMetric.create({ data: { assetId: agent.assetId, agentId: agent.id, eventId: input.event_id, observedAt: new Date(input.observed_at), cpuPct: input.cpu_pct, ramPct: input.ram_pct, diskPct: input.disk_pct, diskMount: input.disk_mount, uptimeS: input.uptime_s === null ? null : BigInt(input.uptime_s), networkBytesSent: input.network_bytes_sent == null ? null : BigInt(input.network_bytes_sent), networkBytesRecv: input.network_bytes_recv == null ? null : BigInt(input.network_bytes_recv) } });
         await tx.agent.update({ where: { id: agent.id }, data: { lastReceivedAt: new Date(), lastFreshHeartbeatAt: new Date() } }); return created;
       });
       data(res, { accepted: true, metric_id: result.id.toString() }, 202);
@@ -331,30 +332,47 @@ export function registerInfrastructureRoutes(app: Express, context: ApiRouteCont
     } catch (error) { if ((error as { code?: string }).code === "P2002") return data(res, { accepted: true, duplicate: true }, 200); throw error; }
   });
   app.post("/api/v1/ingest/events", bearer, agentIngestLimiter, async (req, res) => {
-    const input = validate(z.object({ event_id: ingestId, category: z.string().trim().min(2).max(64).regex(/^[a-z0-9_.-]+$/), actor_ref: z.string().max(160).nullable().optional(), observed_at: z.string().datetime(), metadata: z.record(z.string().regex(/^(event_type|result|protocol|port)$/), z.union([z.string().max(80), z.number(), z.boolean(), z.null()])).optional() }), req.body, res); if (!input) return;
+    const input = validate(z.object({ event_id: ingestId, category: z.string().trim().min(2).max(64).regex(/^[a-z0-9_.-]+$/), actor_ref: z.string().max(160).nullable().optional(), source_ref: z.string().max(160).nullable().optional(), source_type: z.enum(["agent", "website_auth", "firewall", "reverse_proxy"]).optional(), website: z.string().trim().toLowerCase().max(253).regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/).optional(), observed_at: z.string().datetime(), metadata: z.record(z.string().regex(/^(event_type|result|protocol|port|action|decision)$/), z.union([z.string().max(80), z.number(), z.boolean(), z.null()])).optional() }), req.body, res); if (!input) return;
     const agent = (req as AgentRequest).agent!;
+    const sourceCategories: Record<string, string[]> = {
+      agent: ["security.login_failed", "security.login_succeeded", "security.firewall.denied", "network.connection_limited", "security.reverse_proxy.blocked"],
+      website_auth: ["security.login_failed", "security.login_succeeded"],
+      firewall: ["security.firewall.denied", "network.connection_limited"],
+      reverse_proxy: ["security.firewall.denied", "security.reverse_proxy.blocked", "network.connection_limited"],
+    };
+    if (input.source_type && !sourceCategories[input.source_type]?.includes(input.category)) return problem(res, 422, "EVENT_SOURCE_MISMATCH", "Kategori event tidak sesuai dengan sumber log.");
+    if (input.source_type === "website_auth" && input.category === "security.login_failed" && !input.source_ref) return problem(res, 422, "SOURCE_REF_REQUIRED", "Event login gagal perlu identitas sumber agar deteksi dapat mengelompokkan percobaan.");
     if (new Date(input.observed_at).getTime() > Date.now() + 5 * 60 * 1000) return problem(res, 422, "FUTURE_TIMESTAMP", "Waktu event terlalu jauh di masa depan.");
     const asset = await prisma.asset.findUnique({ where: { id: agent.assetId } }); if (!asset) return problem(res, 401, "AGENT_UNAUTHORIZED", "Aset agent tidak tersedia.");
     try {
       const event = await prisma.$transaction(async (tx) => {
-        const actorRef = input.actor_ref ? `[redacted:${createHash("sha256").update(input.actor_ref).digest("hex").slice(0, 12)}]` : null;
-        const created = await tx.securityEvent.create({ data: { environmentId: asset.environmentId, assetId: asset.id, source: "agent", eventId: input.event_id, category: input.category, actorRef, observedAt: new Date(input.observed_at), metadata: input.metadata ?? undefined } });
+        const actorRef = input.actor_ref ? pseudonymizeSource(input.actor_ref) : null;
+        const created = await tx.securityEvent.create({ data: { environmentId: asset.environmentId, assetId: asset.id, source: input.source_type ?? "agent", eventId: input.event_id, category: input.category, actorRef, sourceRef: input.source_ref ? pseudonymizeSource(input.source_ref) : null, website: input.website ?? null, observedAt: new Date(input.observed_at), metadata: input.metadata ?? undefined } });
+        if (input.source_type === "website_auth" && input.category === "security.login_failed" && created.sourceRef) {
+          await evaluatePasswordSpray(tx, { id: created.id, environmentId: created.environmentId, assetId: created.assetId, source: created.source, sourceRef: created.sourceRef, website: created.website, observedAt: created.observedAt });
+        }
         const rule = await tx.detectionRule.findFirst({ where: { enabled: true, category: input.category, key: { notIn: serviceProbes.map((key) => `service.${key}`) } } });
         if (rule) {
           const config = rule.config && typeof rule.config === "object" && !Array.isArray(rule.config) ? rule.config as Record<string, unknown> : {};
           const windowMinutes = Math.min(60, Math.max(1, Number(config.window_minutes ?? 10)));
           const threshold = Math.min(100, Math.max(1, Number(config.threshold ?? 1)));
           const lowerBound = new Date(created.observedAt.getTime() - windowMinutes * 60 * 1000);
-          const eventCount = input.category === "security.login_failed" ? await tx.securityEvent.count({ where: { environmentId: asset.environmentId, assetId: asset.id, category: input.category, actorRef, observedAt: { gte: lowerBound, lte: created.observedAt } } }) : 1;
+          const sourceBurstCategory = ["security.firewall.denied", "network.connection_limited", "security.reverse_proxy.blocked"].includes(input.category);
+          const eventCount = input.category === "security.login_failed"
+            ? await tx.securityEvent.count({ where: { environmentId: asset.environmentId, assetId: asset.id, category: input.category, actorRef, observedAt: { gte: lowerBound, lte: created.observedAt } } })
+            : sourceBurstCategory && created.sourceRef
+              ? await tx.securityEvent.count({ where: { environmentId: asset.environmentId, assetId: asset.id, source: created.source, category: input.category, sourceRef: created.sourceRef, observedAt: { gte: lowerBound, lte: created.observedAt } } })
+              : 1;
           if (eventCount >= threshold) {
             const bucket = Math.floor(created.observedAt.getTime() / (windowMinutes * 60 * 1000));
-            const actorKey = actorRef ? `:${actorRef.slice(-12)}` : "";
-            const episodeKey = `${rule.key}:${asset.publicId}${actorKey}:${bucket}`.slice(0, 128);
+            const subjectRef = input.category === "security.login_failed" ? actorRef : sourceBurstCategory ? created.sourceRef : null;
+            const subjectKey = subjectRef ? `:${subjectRef.slice(-12)}` : "";
+            const episodeKey = `${rule.key}:${asset.publicId}${subjectKey}:${bucket}`.slice(0, 128);
             const severity = ["low", "medium", "high", "critical"].includes(String(config.severity)) ? String(config.severity) : "medium";
             await tx.alert.upsert({
               where: { ruleId_episodeKey: { ruleId: rule.id, episodeKey } },
-              create: { publicId: ulid(), environmentId: asset.environmentId, assetId: asset.id, ruleId: rule.id, ruleVersion: rule.version, episodeKey, severity, triageStatus: "new", conditionState: "active", firstSeenAt: lowerBound, lastSeenAt: created.observedAt, eventCount: BigInt(eventCount) },
-              update: { lastSeenAt: created.observedAt, eventCount: BigInt(eventCount), conditionState: "active", triageStatus: "new", resolvedAt: null, version: { increment: 1 } },
+              create: { publicId: ulid(), environmentId: asset.environmentId, assetId: asset.id, ruleId: rule.id, ruleVersion: rule.version, episodeKey, severity, triageStatus: "new", conditionState: "active", firstSeenAt: lowerBound, lastSeenAt: created.observedAt, eventCount: BigInt(eventCount), evidence: { source: created.source, website: created.website, source_ref: created.sourceRef, threshold, window_minutes: windowMinutes, observed_count: eventCount } },
+              update: { lastSeenAt: created.observedAt, eventCount: BigInt(eventCount), conditionState: "active", resolvedAt: null, evidence: { source: created.source, website: created.website, source_ref: created.sourceRef, threshold, window_minutes: windowMinutes, observed_count: eventCount }, version: { increment: 1 } },
             });
           }
         }

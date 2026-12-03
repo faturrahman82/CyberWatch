@@ -11,7 +11,7 @@ import { prisma } from "./db.js";
 import { verifyBackupFile } from "./backup-integrity.js";
 import { pruneTelemetry } from "./telemetry-retention.js";
 import { trafficWindowQualifies } from "./traffic-detection.js";
-import { recoverQuietPasswordSprayAlerts } from "./security-detection.js";
+import { pseudonymizeSource, recoverQuietPasswordSprayAlerts } from "./security-detection.js";
 
 const adminEmail = "api-test-admin@cyberwatch.invalid";
 const adminPassword = "Api-Test-Only-Password-482!";
@@ -68,7 +68,7 @@ async function signedInAgent(email = adminEmail) {
   const csrf = await client.get("/api/v1/csrf");
   await client.post("/api/v1/login").set("X-CSRF-Token", csrf.body.data.token).send({ email, password: adminPassword }).expect(200);
   const user = await prisma.user.findUniqueOrThrow({ where: { email } });
-  cleanupActorRefs.push(`[redacted:${createHash("sha256").update(user.id.toString()).digest("hex").slice(0, 12)}]`);
+  cleanupActorRefs.push(pseudonymizeSource(user.id.toString())!);
   return client;
 }
 
@@ -84,16 +84,17 @@ beforeAll(async () => {
   for (const detection of [
     { key: "security.http_traffic_anomaly", name: "Dugaan lonjakan trafik HTTP", category: "security.http_traffic_anomaly", config: { request_threshold: 120, error_rate_percent: 20, burst_multiplier: 2, severity: "high" } },
     { key: "security.password_spray", name: "Dugaan password spray", category: "security.password_spray", config: { threshold: 5, window_minutes: 5, severity: "high" } },
+    { key: "security.firewall.denied", name: "API test repeated firewall denies", category: "security.firewall.denied", config: { threshold: 4, window_minutes: 1, severity: "high" } },
   ]) {
     const saved = await prisma.detectionRule.upsert({ where: { key: detection.key }, create: { ...detection, enabled: true, version: 1 }, update: {} });
     await prisma.ruleVersion.upsert({ where: { ruleId_version: { ruleId: saved.id, version: saved.version } }, create: { ruleId: saved.id, version: saved.version, config: detection.config }, update: {} });
   }
   const admin = await prisma.user.create({ data: { publicId: ulid(), name: "API Test Admin", email: adminEmail, passwordHash: await argon2.hash(adminPassword), roleId: adminRole.id } });
   adminPublicId = admin.publicId;
-  cleanupActorRefs.push(`[redacted:${createHash("sha256").update(admin.id.toString()).digest("hex").slice(0, 12)}]`);
+  cleanupActorRefs.push(pseudonymizeSource(admin.id.toString())!);
   await prisma.user.create({ data: { publicId: ulid(), name: "API Test Auditor", email: "api-test-auditor@cyberwatch.invalid", passwordHash: await argon2.hash(adminPassword), roleId: auditorRole.id } });
   const auditor = await prisma.user.findUniqueOrThrow({ where: { email: "api-test-auditor@cyberwatch.invalid" } });
-  cleanupActorRefs.push(`[redacted:${createHash("sha256").update(auditor.id.toString()).digest("hex").slice(0, 12)}]`);
+  cleanupActorRefs.push(pseudonymizeSource(auditor.id.toString())!);
   const asset = await prisma.asset.create({ data: { publicId: ulid(), environmentId: environment.id, name: `API Test Host ${ulid()}`, type: "server", criticality: "medium" } });
   assetId = asset.publicId;
   const token = `cw_agent_${Buffer.from(cryptoRandom()).toString("base64url")}`;
@@ -181,6 +182,73 @@ describe("CyberWatch API boundary", () => {
     expect(sources.body.data.sources.find((row: { key: string }) => row.key === "apache_access_log")).toMatchObject({ status: "online", requests_last_hour: 120, errors_5xx_last_hour: 30 });
   });
 
+  it("ingests per-website authentication and firewall events and opens a password-spray alert", async () => {
+    const sourceRef = "198.51.100.73";
+    const website = "portal.hmps.example";
+    for (let index = 0; index < 5; index += 1) {
+      await request(app).post("/api/v1/ingest/events").set("Authorization", `Bearer ${agentToken}`).send({
+        event_id: `auth-${ulid()}`, source_type: "website_auth", category: "security.login_failed",
+        actor_ref: `person-${index}-${ulid()}@example.invalid`, source_ref: sourceRef, website,
+        observed_at: new Date().toISOString(), metadata: { event_type: "login_failed", result: "failed" },
+      }).expect(202);
+    }
+    for (let index = 0; index < 4; index += 1) {
+      await request(app).post("/api/v1/ingest/events").set("Authorization", `Bearer ${agentToken}`).send({
+        event_id: `firewall-${ulid()}`, source_type: "firewall", category: "security.firewall.denied",
+        source_ref: sourceRef, website, observed_at: new Date().toISOString(), metadata: { event_type: "firewall_denied", port: 443 },
+      }).expect(202);
+    }
+    await request(app).post("/api/v1/ingest/events").set("Authorization", `Bearer ${agentToken}`).send({
+      event_id: `invalid-source-${ulid()}`, source_type: "firewall", category: "security.login_failed",
+      source_ref: sourceRef, observed_at: new Date().toISOString(),
+    }).expect(422);
+
+    const alert = await prisma.alert.findFirstOrThrow({ where: { environmentId: environmentDatabaseId, rule: { key: "security.password_spray" }, conditionState: "active", evidence: { path: "$.source", string_contains: "website_auth" } }, orderBy: { createdAt: "desc" } });
+    expect(alert.evidence).toMatchObject({ source: "website_auth", failed_attempts: 5, distinct_accounts: 5, distinct_account_threshold: 5 });
+    expect(alert.episodeKey).toContain("security.password_spray:website_auth:");
+    const firewallAlert = await prisma.alert.findFirstOrThrow({ where: { environmentId: environmentDatabaseId, rule: { key: "security.firewall.denied" }, conditionState: "active" }, orderBy: { createdAt: "desc" } });
+    expect(firewallAlert).toMatchObject({ assetId: assetDatabaseId, eventCount: 4n, evidence: { source: "firewall", website, threshold: 4, observed_count: 4 } });
+    const stored = await prisma.securityEvent.findFirstOrThrow({ where: { environmentId: environmentDatabaseId, source: "website_auth", category: "security.login_failed", website }, orderBy: { observedAt: "desc" } });
+    expect(stored.sourceRef).toMatch(/^\[redacted:/);
+    expect(stored.sourceRef).not.toContain(sourceRef);
+    expect(stored.actorRef).toMatch(/^\[redacted:/);
+
+    const client = await signedInAgent();
+    const [events, sources, alerts] = await Promise.all([
+      client.get(`/api/v1/events?environment_id=${environmentPublicId}&source=website_auth&search=${website}`).expect(200),
+      client.get(`/api/v1/security/sources?environment_id=${environmentPublicId}`).expect(200),
+      client.get(`/api/v1/alerts?environment_id=${environmentPublicId}&search=portal.hmps.example`).expect(200),
+    ]);
+    expect(events.body.data).toHaveLength(5);
+    const server = sources.body.data.servers.find((row: { asset: string }) => row.asset.includes("API Test Host"));
+    expect(server.security_sources.find((row: { source: string }) => row.source === "website_auth")).toMatchObject({ status: "online", records: 5, websites: [website] });
+    expect(server.security_sources.find((row: { source: string }) => row.source === "firewall")).toMatchObject({ status: "online", records: 4, websites: [website] });
+    expect(alerts.body.data.some((row: { category: string }) => row.category === "security.password_spray")).toBe(true);
+    expect(alerts.body.data.some((row: { category: string }) => row.category === "security.firewall.denied")).toBe(true);
+  });
+
+  it("reports inbound and outbound throughput for the agent's server", async () => {
+    const origin = Date.now() - 15_000;
+    const eventIds: string[] = [];
+    try {
+      for (const [step, sent, received] of [[0, 1_000, 2_000], [1, 2_500, 5_000]] as const) {
+        const eventId = `network-${ulid()}`;
+        eventIds.push(eventId);
+        await request(app).post("/api/v1/ingest/metrics").set("Authorization", `Bearer ${agentToken}`).send({
+          event_id: eventId, observed_at: new Date(origin + step * 15_000).toISOString(),
+          cpu_pct: 15, ram_pct: 40, disk_pct: 30, uptime_s: 100,
+          network_bytes_sent: sent, network_bytes_recv: received,
+        }).expect(202);
+      }
+      const client = await signedInAgent();
+      const response = await client.get(`/api/v1/security/sources?environment_id=${environmentPublicId}`).expect(200);
+      const server = response.body.data.servers.find((row: { asset: string }) => row.asset.includes("API Test Host"));
+      expect(server.network).toMatchObject({ status: "online", receive_bytes_per_second: 200, transmit_bytes_per_second: 100 });
+    } finally {
+      await prisma.serverMetric.deleteMany({ where: { agentId: agentDatabaseId, eventId: { in: eventIds } } });
+    }
+  });
+
   it("detects a password spray across distinct accounts from one source", async () => {
     const client = request.agent(app);
     const csrf = await client.get("/api/v1/csrf");
@@ -243,7 +311,7 @@ describe("CyberWatch API boundary", () => {
     const client = request.agent(app);
     const csrf = await client.get("/api/v1/csrf");
     for (let index = 0; index < 5; index += 1) await client.post("/api/v1/login").set("X-CSRF-Token", csrf.body.data.token).send({ email, password: "incorrect" }).expect(401);
-    const actorRef = `[redacted:${createHash("sha256").update(email.trim().toLowerCase()).digest("hex").slice(0, 12)}]`;
+    const actorRef = pseudonymizeSource(email.trim().toLowerCase())!;
     cleanupActorRefs.push(actorRef);
     const events = await prisma.securityEvent.count({ where: { source: "application", category: "security.login_failed", actorRef } });
     const alert = await prisma.alert.findFirst({ where: { rule: { key: "security.login_failed" }, episodeKey: { contains: actorRef.slice(-12) } }, orderBy: { createdAt: "desc" } });

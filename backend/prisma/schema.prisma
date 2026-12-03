@@ -156,6 +156,8 @@ model ServerMetric {
   diskPct    Decimal? @map("disk_pct") @db.Decimal(5, 2)
   diskMount  String?  @map("disk_mount") @db.VarChar(255)
   uptimeS    BigInt?  @map("uptime_s") @db.UnsignedBigInt
+  networkBytesSent BigInt? @map("network_bytes_sent") @db.UnsignedBigInt
+  networkBytesRecv BigInt? @map("network_bytes_recv") @db.UnsignedBigInt
   @@unique([agentId, eventId])
   @@index([assetId, observedAt])
   @@index([receivedAt])
@@ -214,6 +216,7 @@ model SecurityEvent {
   source        String      @db.VarChar(32)
   eventId       String      @map("event_id") @db.VarChar(100)
   category      String      @db.VarChar(64)
+  website       String?     @db.VarChar(253)
   actorRef      String?     @map("actor_ref_redacted") @db.VarChar(160)
   sourceRef     String?     @map("source_ref_redacted") @db.VarChar(160)
   observedAt    DateTime    @map("observed_at") @db.DateTime(3)

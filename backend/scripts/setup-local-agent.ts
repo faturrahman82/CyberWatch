@@ -48,9 +48,16 @@ try {
   await mkdir(configDir, { recursive: true });
   const configPath = resolve(configDir, "config.json");
   const trafficLogPath = await apacheAccessLogPath();
-  await writeFile(configPath, `${JSON.stringify({ api_url: endpoint, token, interval_seconds: 30, probes: ["mysql_laragon", "cyberwatch_api"], ...(trafficLogPath ? { traffic_log_path: trafficLogPath } : {}) }, null, 2)}\n`, { mode: 0o600 });
+  const securitySources: Array<[string, string]> = [
+    ["CYBERWATCH_WEBSITE_AUTH_LOG", "website_auth"],
+    ["CYBERWATCH_FIREWALL_LOG", "firewall"],
+    ["CYBERWATCH_REVERSE_PROXY_LOG", "reverse_proxy"],
+  ];
+  const securityLogs = securitySources.flatMap(([variable, source]) => process.env[variable]?.trim() ? [{ path: process.env[variable]!.trim(), source }] : []);
+  await writeFile(configPath, `${JSON.stringify({ api_url: endpoint, token, interval_seconds: 30, probes: ["mysql_laragon", "cyberwatch_api"], ...(trafficLogPath ? { traffic_log_path: trafficLogPath } : {}), security_logs: securityLogs }, null, 2)}\n`, { mode: 0o600 });
   console.info(`Agent aktif dibuat untuk host ${machineName}; ID agent ${agent.publicId}.`);
   console.info(trafficLogPath ? `Log trafik Apache terhubung: ${trafficLogPath}` : "Log trafik Apache belum ditemukan; atur CYBERWATCH_APACHE_ACCESS_LOG sebelum setup agent.");
+  console.info(`${securityLogs.length} sumber log keamanan dikonfigurasi.`);
   console.info(`Konfigurasi rahasia disimpan di ${configPath}; jangan dibagikan atau commit.`);
 } catch (error) {
   console.error("Setup agent lab gagal:", error instanceof Error ? error.message : "unknown error");
