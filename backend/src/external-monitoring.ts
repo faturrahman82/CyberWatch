@@ -277,9 +277,22 @@ async function pollProxmox() {
   if (succeeded) {
     const normalized = normalizePve(Object.fromEntries(entries.flatMap(([key, value]) => value === null ? [] : [[key, value]])));
     const clusterReceived = entries.some(([key, value]) => key === "cluster" && Array.isArray(pveData(value)));
+    const previousResources = Array.isArray(snapshot.proxmox.data?.resources) ? snapshot.proxmox.data.resources : [];
+    const previousAt = typeof snapshot.proxmox.data?.resourceSampledAt === "string" ? Date.parse(snapshot.proxmox.data.resourceSampledAt) : NaN;
+    const elapsed = (Date.parse(checkedAt) - previousAt) / 1000;
+    const resources = normalized.resources.map((current) => {
+      const previous = previousResources.map(record).find((item) => item?.id === current.id);
+      const currentUptime = finite(current.uptimeSeconds);
+      const previousUptime = finite(previous?.uptimeSeconds);
+      const rate = (value: number | null, oldValue: unknown) => {
+        const old = finite(oldValue);
+        return current.status === "running" && previous?.status === "running" && currentUptime !== null && previousUptime !== null && currentUptime >= previousUptime && elapsed > 0 && elapsed <= 180 && value !== null && old !== null && value >= old ? (value - old) / elapsed : null;
+      };
+      return { ...current, receiveBytesPerSecond: rate(current.receiveBytesTotal, previous?.receiveBytesTotal), transmitBytesPerSecond: rate(current.transmitBytesTotal, previous?.transmitBytesTotal) };
+    });
     snapshot.proxmox.data = {
       ...normalized,
-      resources: clusterReceived ? normalized.resources : snapshot.proxmox.data?.resources ?? [],
+      resources: clusterReceived ? resources : snapshot.proxmox.data?.resources ?? [],
       resourceSampledAt: clusterReceived ? checkedAt : snapshot.proxmox.data?.resourceSampledAt ?? null,
     };
     const normalizedNode = record(snapshot.proxmox.data.node);
@@ -345,7 +358,7 @@ export function getExternalMonitoredServers() {
       cpuPercent: finite(resource?.cpuPercent),
       memoryPercent,
       diskPercent: usagePercent(resource?.diskBytes, resource?.diskTotalBytes),
-      receiveBytesPerSecond: null, transmitBytesPerSecond: null,
+      receiveBytesPerSecond: finite(resource?.receiveBytesPerSecond), transmitBytesPerSecond: finite(resource?.transmitBytesPerSecond),
       receiveBytesTotal: finite(resource?.receiveBytesTotal), transmitBytesTotal: finite(resource?.transmitBytesTotal),
     });
   }

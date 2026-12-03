@@ -2,7 +2,7 @@ import { ulid } from 'ulid'
 import { z } from 'zod'
 import { prisma } from '../db.js'
 import { Prisma } from '../generated/prisma/client.js'
-import { getExternalMonitoringSnapshot } from '../external-monitoring.js'
+import { getExternalMonitoringSnapshot, getExternalMonitoredServers } from '../external-monitoring.js'
 import type { ApiRouteContext } from './context.js'
 import type { Express } from 'express'
 
@@ -50,6 +50,7 @@ export function registerIncidentsRoutes(app: Express, context: ApiRouteContext) 
     const hmpsNetwork = hmps?.metrics?.network as Record<string, unknown> | undefined;
     const hmpsReceive = typeof hmpsNetwork?.receiveBytesPerSecond === "number" && Number.isFinite(hmpsNetwork.receiveBytesPerSecond) ? hmpsNetwork.receiveBytesPerSecond : null;
     const hmpsTransmit = typeof hmpsNetwork?.transmitBytesPerSecond === "number" && Number.isFinite(hmpsNetwork.transmitBytesPerSecond) ? hmpsNetwork.transmitBytesPerSecond : null;
+    const externalServers = environment.source === "live" ? getExternalMonitoredServers() : [];
     const serverSources = assets.map((asset) => {
       const websites = [...(websiteNames.get(asset.id) ?? new Set<string>([""]))].sort();
       const network = latestMetrics.find((row) => row.asset_id === asset.id)!;
@@ -68,7 +69,11 @@ export function registerIncidentsRoutes(app: Express, context: ApiRouteContext) 
         return { source, status: latest ? (now.getTime() - latest.getTime() <= 300_000 ? "online" : "stale") : "waiting", last_event_at: latest?.toISOString() ?? null, records: count, websites: groups.map((row) => row.website).filter((value): value is string => Boolean(value)).sort() };
       });
       const useHmps = asset.externalMonitorKey === "hmps:host" && hmps?.lastSuccessAt && (hmpsReceive !== null || hmpsTransmit !== null) && !networkFresh;
-      return { asset: asset.name, network: useHmps ? { source: "HMPS API", status: hmps.state === "online" || hmps.state === "partial" ? "online" : "stale", last_seen_at: hmps.lastSuccessAt, receive_bytes_per_second: hmpsReceive, transmit_bytes_per_second: hmpsTransmit } : { source: hasNetwork ? "Agent" : null, status: !hasNetwork ? "waiting" : networkFresh ? "online" : "stale", last_seen_at: hasNetwork ? metric!.receivedAt.toISOString() : null, receive_bytes_per_second: network.receive_bytes_per_second, transmit_bytes_per_second: network.transmit_bytes_per_second }, websites: siteTraffic, security_sources: security };
+      const pve = asset.externalMonitorKey?.startsWith("proxmox:") ? externalServers.find((row) => row.key === asset.externalMonitorKey) : undefined;
+      const pveHasRate = pve && (pve.receiveBytesPerSecond !== null || pve.transmitBytesPerSecond !== null);
+      const pveStale = pve && (pve.status === "stale" || pve.status === "offline" || !pve.sampledAt || now.getTime() - Date.parse(pve.sampledAt) > 45_000);
+      const pveNetwork = pve && !networkFresh ? { source: "Proxmox API", status: pveStale ? "stale" : pveHasRate ? "online" : "waiting", last_seen_at: pve.sampledAt, receive_bytes_per_second: pve.receiveBytesPerSecond, transmit_bytes_per_second: pve.transmitBytesPerSecond, detail: pve.receiveBytesTotal === null && pve.transmitBytesTotal === null ? "API tidak menyediakan counter jaringan" : pve.status !== "running" ? "Kontainer tidak berjalan" : null } : null;
+      return { asset: asset.name, network: useHmps ? { source: "HMPS API", status: hmps.state === "online" || hmps.state === "partial" ? "online" : "stale", last_seen_at: hmps.lastSuccessAt, receive_bytes_per_second: hmpsReceive, transmit_bytes_per_second: hmpsTransmit } : pveNetwork ?? { source: hasNetwork ? "Agent" : null, status: !hasNetwork ? "waiting" : networkFresh ? "online" : "stale", last_seen_at: hasNetwork ? metric!.receivedAt.toISOString() : null, receive_bytes_per_second: network.receive_bytes_per_second, transmit_bytes_per_second: network.transmit_bytes_per_second }, websites: siteTraffic, security_sources: security };
     });
     const latestTrafficReceived = trafficGroups.reduce<Date | null>((latest, row) => row._max.receivedAt && (!latest || row._max.receivedAt > latest) ? row._max.receivedAt : latest, null);
     const latestNetworkReceived = latestMetrics.reduce<Date | null>((latest, row) => row.latest && (!latest || row.latest.receivedAt > latest) ? row.latest.receivedAt : latest, null);
