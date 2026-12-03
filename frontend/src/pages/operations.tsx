@@ -72,6 +72,7 @@ export function DashboardPage() {
       <Kpi label="Alert prioritas" value={fmt(overview.data?.critical_alerts)} detail={fmt(overview.data?.open_incidents) + ' insiden terbuka'} icon={Bell} />
     </div>
     <DashboardSources inventory={inventory} live={source === 'live'} />
+    {source === 'live' && <ProxmoxDashboard inventory={inventory} />}
     <Panel title="Tren trafik HTTP" subtitle="Agregat per menit dari server yang mengirim log. Celah pada grafik menandakan sampel belum diterima."
       action={<Link className="text-action" to="/alerts">Buka alert</Link>}>
       {traffic.error && metric && <p className="monitor-source-warning">Pemeriksaan terbaru gagal. Grafik memakai data terakhir yang diterima.</p>}
@@ -97,6 +98,39 @@ export function DashboardPage() {
     </Panel>
     <WebsiteTrafficPanel key={environmentId} environmentId={environmentId} interval={interval} />
   </>
+}
+
+function ProxmoxDashboard({ inventory }: { inventory: ReturnType<typeof useMonitorInventory> }) {
+  const pve = inventory.external.data?.proxmox as PageRecord | undefined
+  const data = pve?.data as PageRecord | undefined
+  const node = data?.node as PageRecord | undefined
+  const thermal = data?.thermal as PageRecord | undefined
+  const storage = data?.storage as PageRecord | undefined
+  const container = data?.container as PageRecord | undefined
+  const endpoints = pve?.endpoints as PageRecord | undefined
+  const resources = Array.isArray(data?.resources) ? data.resources as PageRecord[] : []
+  const sensors = thermal?.sensors && typeof thermal.sensors === 'object' ? Object.entries(thermal.sensors as PageRecord) : []
+  const duration = (value: unknown) => typeof value === 'number' ? `${Math.floor(value / 86400)} hari ${Math.floor(value % 86400 / 3600)} jam` : '—'
+  return <Panel title="Rincian Proxmox" subtitle="Data API Proxmox diperbarui setiap 15 detik. Trafik jaringan adalah total byte, bukan jumlah kunjungan website.">
+    {inventory.external.isPending ? <PageState loading /> : inventory.external.isError ? <PageState error={inventory.external.error} /> : <>
+      <p className="external-source-foot">Status API: <Status value={pve?.state} /> · Pemeriksaan {dateTime(pve?.checkedAt)} · Berhasil terakhir {dateTime(pve?.lastSuccessAt)}</p>
+      <div className="external-endpoints">{[['cluster', 'Cluster'], ['node', 'Node'], ['thermal', 'Suhu'], ['container', 'CT 101'], ['storage', 'Storage']].map(([key, label]) => <span key={key}>{label} <Status value={endpoints?.[key] ?? pve?.state} /></span>)}</div>
+      {data ? <>
+        <div className="external-stat-grid">
+          <ExternalStat label="CPU node" value={percent(node?.cpuPercent)} />
+          <ExternalStat label="Memori node" value={`${formatBytes(node?.memoryUsedBytes)} / ${formatBytes(node?.memoryTotalBytes)}`} />
+          <ExternalStat label="Suhu CPU" value={thermal?.cpuCelsius == null ? '—' : `${fmt(thermal.cpuCelsius)} °C`} />
+          <ExternalStat label="Waktu aktif node" value={duration(node?.uptimeSeconds)} />
+          <ExternalStat label="Storage local-lvm" value={`${formatBytes(storage?.usedBytes)} / ${formatBytes(storage?.totalBytes)}`} />
+          <ExternalStat label="Penggunaan storage" value={percent(storage?.usedPercent)} />
+          <ExternalStat label="CT 101" value={fmt(container?.status, '—')} />
+        </div>
+        {sensors.length > 0 && <div className="external-sensors">{sensors.map(([name, value]) => <span key={name}>{name}<b>{value == null ? '—' : `${fmt(value)} °C`}</b></span>)}</div>}
+        <p className="external-source-foot">Daftar cluster diterima {dateTime(data.resourceSampledAt)}. Nilai dari endpoint yang gagal dapat kosong; periksa status sumber di atas.</p>
+        <DataTable columns={['Resource', 'Jenis', 'Status', 'CPU', 'Memori', 'Disk', 'Jaringan masuk / keluar total', 'Waktu aktif']} rows={resources.map((resource) => [fmt(resource.name, fmt(resource.id)), fmt(resource.type), <Status key={String(resource.id)} value={resource.status} />, percent(resource.cpuPercent), `${formatBytes(resource.memoryBytes)} / ${formatBytes(resource.memoryTotalBytes)}`, `${formatBytes(resource.diskBytes)} / ${formatBytes(resource.diskTotalBytes)}`, `${formatBytes(resource.receiveBytesTotal)} / ${formatBytes(resource.transmitBytesTotal)}`, duration(resource.uptimeSeconds)])} empty="Belum ada daftar resource dari API cluster." />
+      </> : <p className="external-source-foot">Belum ada data dari API Proxmox. Periksa status endpoint dan koneksi backend.</p>}
+    </>}
+  </Panel>
 }
 
 function ExternalMonitoringPanel({ source }: { source: string }) {
